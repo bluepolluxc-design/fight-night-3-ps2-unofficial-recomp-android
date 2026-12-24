@@ -37,8 +37,8 @@ public class MainActivity extends Activity {
     private static final String KEY = "game";
     private Backdrop view;
     private TextView title, text;
-    private Button play, choose, report, help, slow, fast, icon, shape, size, touch;
-    private LinearLayout touchRow, rateRow;
+    private Button play, choose, report, help, slow, fast, icon, shape, size, touch, number, edges, look, samples;
+    private LinearLayout touchRow, rateRow, lookRow;
     private SharedPreferences saved;
     private int job;
     private static final int PLAIN = 0xD92B110B, CHOSEN = 0xFFE9A42B, RED = 0xFFC4161C; // the colours of the game's own menus
@@ -89,6 +89,30 @@ public class MainActivity extends Activity {
             saved.edit().putInt("picture", (picture(MainActivity.this) + 1) % 3).apply();
             showTouch();
         } });
+        number = button(""); // the FPS counter in the game
+        number.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
+            saved.edit().putBoolean("counter", !counter(MainActivity.this)).apply();
+            showTouch();
+        } });
+        look = button(""); // resolution and edges together
+        look.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
+            int next = (preset(MainActivity.this) + 1) % 4; // Custom is -1, so Low comes after it
+            saved.edit().putInt("resolution", next).putBoolean("smooth", next != 0).putInt("msaa", next == 3 ? 4 : 0).apply();
+            showRate();
+            showTouch();
+            if (next == 3) toast("Ultra is for fast phones. If the FPS drop or the phone gets hot, choose High or Medium.");
+        } });
+        samples = button(""); // anti-aliasing while the picture is drawn: off, 2x, 4x
+        samples.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
+            int now = msaa(MainActivity.this);
+            saved.edit().putInt("msaa", now == 0 ? 2 : now == 2 ? 4 : 0).apply();
+            showTouch();
+        } });
+        edges = button(""); // soft edges
+        edges.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
+            saved.edit().putBoolean("smooth", !smooth(MainActivity.this)).apply();
+            showTouch();
+        } });
         play = button("PLAY");
         play.setTextSize(19);
         play.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -105,8 +129,9 @@ public class MainActivity extends Activity {
 
         panel.addView(title);
         panel.addView(text);
-        panel.addView(rateRow = row(slow, fast, size));
+        panel.addView(rateRow = row(slow, fast, look));
         panel.addView(touchRow = row(touch, shape));
+        panel.addView(lookRow = row(size, edges, samples, number));
         LinearLayout.LayoutParams playAt = new LinearLayout.LayoutParams(-1, dp(52));
         playAt.bottomMargin = dp(8);
         panel.addView(play, playAt);
@@ -141,6 +166,11 @@ public class MainActivity extends Activity {
         if (askedLayout >= 0 && askedLayout < 3) { saved.edit().putInt("layout", askedLayout).apply(); showTouch(); }
         int askedSize = getIntent().getIntExtra("resolution", -1);
         if (askedSize >= 0 && askedSize < 4) { saved.edit().putInt("resolution", askedSize).apply(); showRate(); }
+        int askedSamples = getIntent().getIntExtra("msaa", -1);
+        if (askedSamples >= 0) saved.edit().putInt("msaa", askedSamples).apply();
+        if (getIntent().hasExtra("smooth")) saved.edit().putBoolean("smooth", getIntent().getBooleanExtra("smooth", true)).apply();
+        showRate();
+        showTouch();
         if (saved.contains(KEY)) check(); else welcome();
         if (getIntent().getBooleanExtra("help", false)) showHelp(); // tests over the USB cable
     }
@@ -199,6 +229,7 @@ public class MainActivity extends Activity {
         boolean high = rate(this) == 60;
         choose(slow, !high);
         choose(fast, high);
+        look.setText("Graphics: " + (preset(this) < 0 ? "Custom" : LOOKS[preset(this)]));
         size.setText("Resolution: " + new String[] {"480", "720", "900", "1080"}[resolution(this)]);
     }
 
@@ -210,7 +241,22 @@ public class MainActivity extends Activity {
     /** 0: 480 (the PS2's own picture), 1: 720, 2: 900, 3: 1080 lines. */
     static int resolution(Activity a) { return Math.max(0, Math.min(3, a.getSharedPreferences("MainActivity", MODE_PRIVATE).getInt("resolution", 0))); }
 
+    /** Whether the FPS counter is shown while the game runs. */
+    static boolean counter(Activity a) { return a.getSharedPreferences("MainActivity", MODE_PRIVATE).getBoolean("counter", true); }
+
+    /** Whether the edges in the picture are made soft. */
+    static boolean smooth(Activity a) { return a.getSharedPreferences("MainActivity", MODE_PRIVATE).getBoolean("smooth", resolution(a) != 0); }
+    static final String[] LOOKS = {"Low", "Medium", "High", "Ultra"};
+    /** 0 to 3: Low (480, original edges), Medium (720), High (900), Ultra (1080 and MSAA 4x), all three with FXAA. -1: a mix of the player's own. */
+    static int preset(Activity a) { return smooth(a) == (resolution(a) != 0) && msaa(a) == (resolution(a) == 3 ? 4 : 0) ? resolution(a) : -1; }
+    /** 0: off, 2 or 4 samples in every dot. */
+    static int msaa(Activity a) { int n = a.getSharedPreferences("MainActivity", MODE_PRIVATE).getInt("msaa", 0); return n == 2 || n == 4 ? n : 0; }
+
     private void showTouch() {
+        look.setText("Graphics: " + (preset(this) < 0 ? "Custom" : LOOKS[preset(this)]));
+        samples.setText(msaa(this) == 0 ? "MSAA: off" : "MSAA: " + msaa(this) + "x");
+        edges.setText(smooth(this) ? "FXAA: on" : "FXAA: off");
+        number.setText(counter(this) ? "FPS: shown" : "FPS: hidden");
         touch.setText("Controls: " + new String[] {"punch buttons", "punch stick", "PS2 buttons"}[layout(this)]);
         shape.setText(new String[] {"Picture: full screen", "Picture: 16:9", "Picture: 4:3"}[picture(this)]);
     }
@@ -267,6 +313,7 @@ public class MainActivity extends Activity {
         play.setVisibility(canPlay ? View.VISIBLE : View.GONE);
         rateRow.setVisibility(canPlay ? View.VISIBLE : View.GONE);
         touchRow.setVisibility(canPlay ? View.VISIBLE : View.GONE);
+        lookRow.setVisibility(canPlay ? View.VISIBLE : View.GONE);
         icon.setVisibility(canPlay ? View.VISIBLE : View.GONE);
         report.setVisibility(reportFile(this).length() > 0 ? View.VISIBLE : View.GONE);
         Log.i("porttest", head + " | " + body.replace('\n', '|'));
@@ -287,12 +334,17 @@ public class MainActivity extends Activity {
         "What you need", "Your own Fight Night Round 3 disc for PS2 (USA version, SLUS-21383), copied to one .iso file. "
             + "The app has no game file inside and does not download one. The file is about 4.5 GB, on the phone or on an SD card.",
         "Start", "1. Tap Choose game file and pick your .iso file.\n2. Wait a few seconds while the app checks it.\n3. Tap Play. The first screen can take up to a minute.",
-        "30 or 60 FPS", "30 is right for most phones. 60 is for fast phones only. If the game speed at the bottom of the screen stays under 95%, choose 30.",
+        "30 or 60 FPS", "30 is right for most phones. 60 is for fast phones only. The number at the bottom of the screen shows the FPS while you play: white is fine, yellow and red mean it dropped. If it drops often, choose 30 or a lower resolution. It may drop for a moment while a fight loads. The FPS button shows or hides it.",
+        "Graphics", "One button for the whole look. Low: for slow phones. Medium: right for most phones. High: sharper. Ultra: the sharpest, for fast phones. "
+            + "Custom means that you chose the resolution, FXAA or MSAA yourself.",
         "Resolution", "480 is what the PS2 drew: the lightest one, best for slow phones. 720, 900 and 1080 make the boxers and the ring sharper. "
-            + "If the phone gets hot or the game speed drops, choose a lower one. Change it before you tap Play.",
-        "Menus", "Push the Move stick up or down, or use the arrows. \u2715: select. \u25B3: back. The pause button or START: skip a film.",
+            + "If the phone gets hot or the FPS drop, choose a lower one. Change it before you tap Play.",
+        "FXAA", "On softens the stair steps at the edges of the boxers, the ropes and the audience. Off shows the picture just as it is drawn and is a little lighter for the phone.",
+        "MSAA", "Also makes edges smooth, but while the picture is drawn: the outlines of the boxers, the ring and the ropes get cleaner. 4x is better than 2x and works the phone harder. "
+            + "You can use it together with FXAA. If the FPS drop, turn it off. On a phone that cannot do it, nothing changes.",
+        "Menus", "The menus have their own buttons. Arrows: move. \u2715: select. \u25B3: back. \u25A1: help. START: accept, or skip a film. L1 and R1: the next page, where the game shows them.",
         "Fighting", "Move with your left thumb: it works wherever your thumb lands at the bottom left. Hold Lean / body while you punch to hit the body. "
-            + "Signature is the strong punch. In the menus it selects (\u2715), and Clinch goes back (\u25B3).",
+            + "Signature is the strong punch. Illegal blow (\u25CB) is the boxer's own dirty trick: a head butt, an elbow or a back hand. With Lean / body held it goes to the body: a knee or a low blow. Taunt (\u25A1) only shows off, so keep your distance. While the fight is paused it selects (\u2715), and Clinch goes back (\u25B3).",
         "Controls", "Tap the Controls button to change it. Punch buttons: one tap, one punch. Punch stick: push up and to a side for a straight, side and then up for a hook, down and then up for an uppercut. "
             + "PS2 buttons: like the original controller. The eye makes the buttons invisible, but they still work.",
         "Your own buttons", "In the game, tap the sliders at the top right. The game waits. Drag a button to move it. Tap one and use the Size bar to change only that one, "
@@ -301,7 +353,7 @@ public class MainActivity extends Activity {
             + "Menus are stretched to the same shape, and the opening films fill it too. Change it before you tap Play.",
         "Home icon", "Pick a picture from your phone, and the app gets a second icon with it on your home screen.",
         "Knocked down?", "Two rings marked L and R appear. Move both sticks to bring them onto the red ring in the middle, before the count reaches 10.",
-        "Controller", "Connect a USB or Bluetooth controller at any time. The buttons on the screen disappear, and they come back when you disconnect it or touch the screen.",
+        "Controller", "Connect a USB or Bluetooth controller at any time. The buttons on the screen disappear, and they come back when you disconnect it or touch the screen. If your controller has motors, it vibrates as on the PS2. You can turn that off in the game's own Options.",
         "Stop playing", "Close the app from the list of recent apps. Your progress is kept only after the game says Save Successful.",
         "About", "Fight Night 3 PS2 - Unofficial Recomp for Android. A free fan project, not made, approved or supported by Electronic Arts or Sony. "
             + "It has none of the game's pictures, sound or films inside: they are read from your own disc copy. "

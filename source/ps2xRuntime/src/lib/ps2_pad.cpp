@@ -3,7 +3,12 @@
 #include <cstring>
 #include "fnr3_android.h" // FNR3-ANDROID
 #include "fnr3_touch.h" // FNR3-TOUCH
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #if defined(__ANDROID__)
+#include <jni.h>
 #include "fnr3_icons.h"
 #include <atomic>
 #include <chrono>
@@ -40,6 +45,9 @@ namespace
 
 #if defined(__ANDROID__)
 extern std::atomic<bool> g_fnr3Scene; // FNR3-TOUCH: ps2_runtime.cpp
+extern std::atomic<bool> g_fnr3Menu;  // FNR3-MENU: ps2_runtime.cpp
+int fnr3ShownFps();                   // FNR3-PACE: ps2_runtime.cpp
+bool fnr3FilmOn(uint64_t tick);
 
 // FNR3-ANDROID: touch controls, thin white outlines and white icons laid over the picture.
 namespace fnr3android
@@ -132,24 +140,18 @@ namespace fnr3android
             }
         }
 
-        void speedText(uint64_t tick, float w, float h)
+        // FNR3-PACE: how many new pictures were really shown in the last second, twice a second, so a drop can be seen while playing.
+        // White: fine. Yellow and red: fewer than chosen. Ring scenes and films have a slower rhythm of their own: always white.
+        void fpsText(uint64_t tick, float w, float h)
         {
-            static int64_t s_start = nowMs();
-            static uint64_t s_tick = tick;
-            static int s_pictures = 0;
-            static char s_text[48] = "";
-            ++s_pictures;
-            const int64_t now = nowMs();
-            if (now - s_start >= 1000)
-            {
-                const double seconds = static_cast<double>(now - s_start) / 1000.0;
-                std::snprintf(s_text, sizeof(s_text), "game speed %d%%", static_cast<int>(std::lround((tick - s_tick) / seconds / 59.94 * 100.0)));
-                s_start = now;
-                s_tick = tick;
-                s_pictures = 0;
-            }
-            const int size = static_cast<int>(h * 0.028f);
-            DrawText(s_text, static_cast<int>(w * 0.5f) - MeasureText(s_text, size) / 2, static_cast<int>(h * 0.965f), size, Color{255, 255, 255, 130});
+            static const int s_wanted = []() { const char *e = std::getenv("PS2X_GAME_FPS"); return e && std::atoi(e) == 30 ? 30 : 60; }();
+            const int fps = fnr3ShownFps();
+            char text[24];
+            std::snprintf(text, sizeof(text), "%d FPS", fps);
+            const bool judge = !g_fnr3Scene.load(std::memory_order_relaxed) && !fnr3FilmOn(tick);
+            const Color ink = judge && fps * 10 < s_wanted * 7 ? Color{255, 90, 80, 230} : judge && fps * 100 < s_wanted * 92 ? Color{255, 205, 70, 230} : Color{255, 255, 255, 165};
+            const int size = static_cast<int>(h * 0.034f);
+            DrawText(text, static_cast<int>(w * 0.5f) - MeasureText("30 FPS", size) / 2, static_cast<int>(h * 0.957f), size, ink);
         }
     }
 
@@ -200,7 +202,9 @@ namespace fnr3android
     void touchFrame(uint64_t vsyncTick)
     {
         const float w = static_cast<float>(GetScreenWidth()), h = static_cast<float>(GetScreenHeight());
-        speedText(vsyncTick, w, h);
+        static const bool s_fps = []() { const char *e = std::getenv("PS2X_SHOW_FPS"); return !e || e[0] != '0'; }(); // the app's own switch
+        if (s_fps)
+            fpsText(vsyncTick, w, h);
         const int64_t now = nowMs();
         const bool withController = controllerInUse(now);
         g_controller.store(withController);
@@ -243,6 +247,12 @@ namespace fnr3android
         {
             std::lock_guard<std::mutex> lock(g_punchMutex);
             g_touch.scene = g_fnr3Scene.load(std::memory_order_relaxed);
+            const bool menu = g_fnr3Menu.load(std::memory_order_relaxed);
+            if (g_touch.menu != menu && !g_touch.editing) // the buttons do not change while somebody arranges them
+            {
+                g_touch.menu = menu;
+                std::fprintf(stderr, "[fnr3:android] %s buttons\n", menu ? "menu" : "fight");
+            }
             const bool was = g_touch.editing;
             g_touch.frame(fingers, count, w, h, now);
             if (g_touch.editing != was)
@@ -269,7 +279,7 @@ namespace fnr3android
 
         const auto alpha = [](float a) { return static_cast<unsigned char>(std::min(255.0f, a * g_touch.opacity)); };
         const auto white = [&](float a) { return Color{255, 255, 255, alpha(a)}; };
-        // The sheet of icons and outlines: 8 x 4 cells.
+        // The sheet of icons and outlines: 8 x 5 cells.
         static const Texture2D s_sheet = []()
         {
             Image image = LoadImageFromMemory(".png", fnr3touch::kIconSheet, static_cast<int>(sizeof(fnr3touch::kIconSheet)));
@@ -346,7 +356,7 @@ namespace fnr3android
                 DrawTriangle(tip, a, b, white((pressed & kArrows[i]) != 0u ? 255 : 205));
             }
         }
-        for (int s = 0; s < (look.punchStick ? 2 : 1); ++s)
+        for (int s = 0; s < look.sticks; ++s)
         {
             const Stick &k = g_touch.stick[s];
             const float r = look.stickR[s] * h;
@@ -407,9 +417,104 @@ namespace fnr3android
 }
 #endif
 
-#if defined(__ANDROID__)
-extern "C" __attribute__((visibility("default"), used)) void Java_com_eli_fnr3port_GameActivity_nativeController(void *, void *, unsigned char connected)
+// FNR3-RUMBLE: the game's two motors go to the player's controller, never to the phone itself. The game's own Vibration option decides.
+namespace
 {
+    std::atomic<uint32_t> g_motors{0u}; // small | large << 8
+    std::atomic<int64_t> g_motorsAt{0};
+    int64_t rumbleMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+#if defined(__ANDROID__)
+    JavaVM *g_rumbleVm = nullptr;
+    jclass g_rumbleClass = nullptr;
+    std::atomic<jmethodID> g_rumbleMethod{nullptr};
+    void sendRumble(uint8_t small, uint8_t large)
+    {
+        const jmethodID method = g_rumbleMethod.load();
+        JNIEnv *env = nullptr;
+        if (!method || (g_rumbleVm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK && g_rumbleVm->AttachCurrentThread(&env, nullptr) != JNI_OK))
+            return;
+        env->CallStaticVoidMethod(g_rumbleClass, method, static_cast<jint>(small), static_cast<jint>(large));
+        if (env->ExceptionCheck())
+            env->ExceptionClear();
+    }
+#elif defined(_WIN32)
+    void sendRumble(uint8_t small, uint8_t large);
+#else
+    void sendRumble(uint8_t, uint8_t) {}
+#endif
+}
+#if defined(_WIN32)
+extern "C" __declspec(dllimport) void *__stdcall LoadLibraryA(const char *);
+extern "C" __declspec(dllimport) void *__stdcall GetProcAddress(void *, const char *);
+namespace
+{
+    // Controllers of the Xbox kind (XInput); raylib has no vibration on Windows.
+    void sendRumble(uint8_t small, uint8_t large)
+    {
+        struct Motors
+        {
+            uint16_t left, right;
+        };
+        using SetState = unsigned long(__stdcall *)(unsigned long, Motors *);
+        static const SetState s_set = []() -> SetState
+        {
+            void *lib = LoadLibraryA("xinput1_4.dll");
+            if (!lib)
+                lib = LoadLibraryA("xinput9_1_0.dll");
+            return lib ? reinterpret_cast<SetState>(GetProcAddress(lib, "XInputSetState")) : nullptr;
+        }();
+        if (!s_set)
+            return;
+        Motors motors{static_cast<uint16_t>(large * 257u), static_cast<uint16_t>(small ? 0xB000u : 0u)};
+        for (unsigned long i = 0; i < 4u; ++i) // the first one that is connected
+            if (s_set(i, &motors) == 0u)
+                break;
+    }
+}
+#endif
+void fnr3SetMotors(int port, uint8_t small, uint8_t large)
+{
+    if (port != 0)
+        return;
+    const uint32_t now = (small ? 1u : 0u) | static_cast<uint32_t>(large) << 8;
+    if (g_motors.exchange(now, std::memory_order_relaxed) != now)
+    {
+        static const bool s_log = std::getenv("PS2X_PERF_LOG") != nullptr;
+        static std::atomic<uint32_t> s_changes{0u};
+        if (s_log && s_changes.fetch_add(1u) < 200u)
+            std::fprintf(stderr, "[fnr3:rumble] small %u large %u\n", now & 1u, now >> 8);
+    }
+    g_motorsAt.store(rumbleMs(), std::memory_order_relaxed);
+}
+// Main loop, once per picture. A motor that is on is told so again now and then (on Android each order lasts one second), and
+// one that the game has not mentioned for five seconds is switched off.
+void fnr3RumbleFrame()
+{
+    static uint32_t s_sent = 0u;
+    static int64_t s_at = 0;
+    const int64_t now = rumbleMs();
+    uint32_t want = g_motors.load(std::memory_order_relaxed);
+    if (want != 0u && now - g_motorsAt.load(std::memory_order_relaxed) > 5000)
+        want = 0u;
+    if (want == s_sent && (want == 0u || now - s_at < 700))
+        return;
+    s_sent = want;
+    s_at = now;
+    sendRumble(static_cast<uint8_t>(want & 0xFFu), static_cast<uint8_t>(want >> 8));
+}
+
+#if defined(__ANDROID__)
+extern "C" __attribute__((visibility("default"), used)) void Java_com_eli_fnr3port_GameActivity_nativeController(JNIEnv *env, jclass activity, jboolean connected)
+{
+    if (!g_rumbleMethod.load() && env->GetJavaVM(&g_rumbleVm) == JNI_OK) // FNR3-RUMBLE: the way back to the app
+    {
+        g_rumbleClass = static_cast<jclass>(env->NewGlobalRef(activity));
+        const jmethodID method = env->GetStaticMethodID(activity, "rumble", "(II)V");
+        if (env->ExceptionCheck())
+            env->ExceptionClear();
+        else
+            g_rumbleMethod.store(method);
+    }
     fnr3android::setController(connected != 0);
 }
 #endif

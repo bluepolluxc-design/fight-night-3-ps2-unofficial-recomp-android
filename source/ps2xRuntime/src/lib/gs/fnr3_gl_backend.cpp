@@ -1,6 +1,8 @@
 // FNR3-GL: see fnr3_gl_backend.h.
 #include "../fnr3_gfx_thread.h" // FNR3-GFX
 #include "../fnr3_android.h" // FNR3-ANDROID
+#include <bitset>
+#include <memory>
 #include <utility>
 #include <cstdlib>
 #include "runtime/gs/fnr3_gl_backend.h"
@@ -44,6 +46,33 @@ namespace
     }
     inline bool fine() { return g_res != 1.0f; }
     inline GLsizei fpx(uint32_t v) { return static_cast<GLsizei>(static_cast<float>(v) * g_res + 0.5f); }
+
+    // FNR3-MSAA: PS2X_MSAA = 2 or 4 samples in every dot of the picture with the 3D scene (640 wide, 32 bits), so the edges of the
+    // boxers, the ring and the ropes come out soft. Two ways:
+    // - phones: GL_EXT_multisampled_render_to_texture. The samples live only in the graphics chip's own fast memory; the texture always
+    //   holds the finished picture. Without the extension it stays off (storing all the samples would be too slow there).
+    // - PC: buffers with samples beside the texture, copied when somebody reads the picture (Settle).
+    GLsizei g_samples = 0;
+    bool g_samplesInTile = false;
+    constexpr GLenum kRenderbuffer = 0x8D41u, kDepth24 = 0x81A6u, kDepth16 = 0x81A5u, kMaxSamples = 0x8D57u;
+    struct SampleApi
+    {
+        void(FNR3_GLAPI *GenRenderbuffers)(GLsizei, GLuint *) = nullptr;
+        void(FNR3_GLAPI *BindRenderbuffer)(GLenum, GLuint) = nullptr;
+        void(FNR3_GLAPI *Storage)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;
+        void(FNR3_GLAPI *FramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint) = nullptr;
+        void(FNR3_GLAPI *FramebufferTexture2DMultisample)(GLenum, GLenum, GLenum, GLuint, GLint, GLsizei) = nullptr; // in tile only
+        void(FNR3_GLAPI *GetIntegerv)(GLenum, GLint *) = nullptr;
+    } g_ms;
+    bool hasSamples(uint32_t fbw, uint32_t psm) { return g_samples != 0 && fbw == 10u && (psm == GS_PSM_CT32 || psm == GS_PSM_CT24); }
+    GLuint sampleBuffer(GLenum format, uint32_t fbw)
+    {
+        GLuint id = 0;
+        g_ms.GenRenderbuffers(1, &id);
+        g_ms.BindRenderbuffer(kRenderbuffer, id);
+        g_ms.Storage(kRenderbuffer, g_samples, format, fpx(fbw * 64u), fpx(kTargetHeight));
+        return id;
+    }
     GLuint g_plainTex = 0, g_plainFbo = 0; // a picture in the GS's own size, on its way from or to local memory
     uint32_t g_plainWidth = 0;
     constexpr size_t kVboBytes = 4u * 1024u * 1024u;
@@ -69,10 +98,30 @@ namespace
     // (source pages, palette, what was there before, where and how) and copied back the next time. The drawing thread only.
     struct SpriteMemo
     {
-        std::vector<uint8_t> bytes;
+        std::shared_ptr<std::vector<uint8_t>> bytes = std::make_shared<std::vector<uint8_t>>();
+        std::vector<uint64_t> pages; // each page's number (FNR3-PAGEHASH)
         uint64_t lastUse = 0;
     };
     std::unordered_map<uint64_t, SpriteMemo> g_spriteMemo;
+    // FNR3-PAGEHASH: a page's contents as a number, good as long as the page has the version it was made for. The skins of the boxers
+    // (and of everybody else in the ring between two rounds) go copy -> add -> texture; each step used to read all of it again.
+    uint64_t g_pageHash[512]{}, g_pageHashVersion[512]{};
+    uint64_t g_spriteMemoNew = 0, g_spritePlain = 0; // made anew; kinds that are never kept
+    std::bitset<512> g_spriteKnown; // pages the last small sprite filled with contents whose number is known
+    // FNR3-WAITING: such a result is copied into local memory only when somebody reads or changes those pages (Fill). Nearly always the
+    // next skin is made in the same place first, and the texture it became is recognized by its numbers.
+    std::bitset<512> g_waiting;
+    struct WaitingPage
+    {
+        std::shared_ptr<const std::vector<uint8_t>> from;
+        size_t at = 0;
+    };
+    WaitingPage g_waitingPages[512];
+    bool pageHashes()
+    {
+        static const bool s_on = [] { const char *e = std::getenv("PS2X_PAGE_HASH"); return !e || e[0] != '0'; }();
+        return s_on;
+    }
     uint64_t g_spriteMemoClock = 0, g_spriteMemoBytes = 0, g_spriteMemoHits = 0;
 
     double nowMs()
@@ -258,9 +307,9 @@ layout(location = 1) in vec3 aTex;
 layout(location = 2) in vec4 aCol;
 layout(location = 3) in float aFog;
 uniform vec4 uScale;
-out vec3 vTex;
-out vec4 vCol;
-out float vFog;
+EDGE out vec3 vTex;
+EDGE out vec4 vCol;
+EDGE out float vFog;
 void main()
 {
     gl_Position = vec4(aPos.xy * uScale.xy + uScale.zw, aPos.z * 2.0 - 1.0, 1.0);
@@ -280,9 +329,9 @@ uniform float uAref;
 uniform float uSrcScale;
 uniform float uRes;
 uniform sampler2D uDest;
-in vec3 vTex;
-in vec4 vCol;
-in float vFog;
+EDGE in vec3 vTex;
+EDGE in vec4 vCol;
+EDGE in float vFog;
 layout(location = 0) out vec4 oColor;
 
 #ifdef MANUAL
@@ -436,6 +485,25 @@ Fnr3GlBackend::Fnr3GlBackend(Api::GetProc getProc, bool gles) : m_gles(gles), m_
     m_cpu.SetRasterThreads(1); // draws at once, so local memory is always current
     m_pageVersion.fill(1u);
     m_ready = true;
+    if (const char *e = std::getenv("PS2X_MSAA"); e && std::atoi(e) >= 2) // FNR3-MSAA
+    {
+        const auto get = [&](auto &to, const char *name) { to = reinterpret_cast<std::remove_reference_t<decltype(to)>>(getProc(name)); return to != nullptr; };
+        const char *extensions = m_gles ? reinterpret_cast<const char *>(gl.GetString(0x1F03u)) : nullptr;
+        g_samplesInTile = extensions && std::strstr(extensions, "GL_EXT_multisampled_render_to_texture");
+        bool all = get(g_ms.GenRenderbuffers, "glGenRenderbuffers") && get(g_ms.BindRenderbuffer, "glBindRenderbuffer") &&
+                   get(g_ms.FramebufferRenderbuffer, "glFramebufferRenderbuffer") && get(g_ms.GetIntegerv, "glGetIntegerv") &&
+                   get(g_ms.Storage, g_samplesInTile ? "glRenderbufferStorageMultisampleEXT" : "glRenderbufferStorageMultisample");
+        if (g_samplesInTile)
+            all = get(g_ms.FramebufferTexture2DMultisample, "glFramebufferTexture2DMultisampleEXT") && all;
+        GLint most = 0;
+        if (all)
+            g_ms.GetIntegerv(kMaxSamples, &most);
+        g_samples = all && (g_samplesInTile || !m_gles) ? std::min<GLint>(std::atoi(e) >= 4 ? 4 : 2, most) : 0;
+        if (g_samples < 2)
+            g_samples = 0;
+        std::fprintf(stderr, "[fnr3:msaa] asked for %s, %d samples (%s, at most %d here)\n", e, g_samples,
+                     g_samples == 0 ? "not possible on this device" : g_samplesInTile ? "inside the graphics chip" : "own buffers", most);
+    }
     std::fprintf(stderr, "[fnr3:gl] pictures are drawn at %.1f times the PS2's size (%d lines)\n", g_res, fpx(448u));
 }
 
@@ -453,6 +521,32 @@ void Fnr3GlBackend::Warn(const char *what, const GSDrawState &s)
 }
 
 // ---- pages ---------------------------------------------------------------------------------------------
+
+// Brings local memory up to date in these pages (FNR3-WAITING).
+void Fnr3GlBackend::Fill(const Pages &pages)
+{
+    const Pages now = pages & g_waiting;
+    if (now.none())
+        return;
+    g_waiting &= ~now;
+    forPages(now, [&](uint32_t p)
+             {
+                 std::memcpy(m_vram + static_cast<size_t>(p) * 8192u, g_waitingPages[p].from->data() + g_waitingPages[p].at, 8192u);
+                 g_waitingPages[p].from.reset(); });
+    m_cpu.TextureFlush(); // its texture page copy may hold the old bytes
+}
+
+uint64_t Fnr3GlBackend::PageHash(uint32_t page)
+{
+    if (!pageHashes() || g_pageHashVersion[page] != m_pageVersion[page])
+    {
+        if (g_waiting.test(page))
+            Fill(Pages{}.set(page));
+        g_pageHash[page] = hashBytes(m_vram + static_cast<size_t>(page) * 8192u, 8192u, 0x5EED0F5B12ull);
+        g_pageHashVersion[page] = m_pageVersion[page];
+    }
+    return g_pageHash[page];
+}
 
 const Fnr3GlBackend::Pages &Fnr3GlBackend::Span(uint32_t base, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
@@ -512,6 +606,13 @@ Fnr3GlBackend::Pages Fnr3GlBackend::WholePages(uint32_t base, uint32_t bw, uint3
 
 void Fnr3GlBackend::CpuWillRead(const Pages &pages)
 {
+    TakeBack(pages);
+    Fill(pages);
+}
+
+// Only what the GPU drew.
+void Fnr3GlBackend::TakeBack(const Pages &pages)
+{
     for (auto &t : m_targets)
         if ((t->owned & pages).any())
             ReadBack(*t);
@@ -519,7 +620,7 @@ void Fnr3GlBackend::CpuWillRead(const Pages &pages)
 
 // Local memory is about to change in these pages.
 // The pages in whole are written from end to end: what a picture had there is not worth reading back.
-void Fnr3GlBackend::CpuWrote(const Pages &pages, const Pages &whole)
+void Fnr3GlBackend::CpuWrote(const Pages &pages, const Pages &whole, bool fill)
 {
     // FNR3-SMALL: the 16-bit pictures are steps of the game's blur, used at once. Memory the game writes there later is textures
     // again: the rest of such a page is not worth stopping the GPU for.
@@ -527,7 +628,9 @@ void Fnr3GlBackend::CpuWrote(const Pages &pages, const Pages &whole)
         t->owned &= t->psm == GS_PSM_CT16 ? ~pages : ~whole;
     if (m_palette.waits && pages.test((m_palette.tex0.cbp >> 5) & 511u))
         ResolveClut();
-    CpuWillRead(pages);
+    TakeBack(pages);
+    if (fill)
+        Fill(pages);
     for (auto &t : m_targets)
         t->valid &= ~pages;
     const uint64_t version = ++m_nextVersion;
@@ -571,6 +674,7 @@ namespace
 void Fnr3GlBackend::ReadBack(Target &t)
 {
     ResolveClut();
+    Fill(t.owned);
     ++stats.readbacks;
 #ifdef FNR3_RB
     std::fprintf(stderr, "[rb] fbp=%x,%u,%x owned %zu\n", t.fbp, t.fbw, t.psm, t.owned.count());
@@ -593,6 +697,7 @@ void Fnr3GlBackend::ReadBack(Target &t)
             if (!t.owned.test(page))
                 continue;
             m_pageVersion[page] = version;
+            g_pageHashVersion[page] = 0u;
             for (uint32_t y = 0; y < table.h; ++y)
                 forRow(table, t.psm, t.fbp * 32u, t.fbw, py * table.h + y, pcol * table.w, (pcol + 1u) * table.w, [&](uint32_t x, uint32_t at)
                        {
@@ -618,6 +723,10 @@ void Fnr3GlBackend::ReadBack(Target &t)
 
 void Fnr3GlBackend::LoadFromVram(Target &t, const Pages &pages)
 {
+    Fill(pages);
+    if (t.samplesNew) // FNR3-MSAA: only some pages change
+        Settle(t);
+    t.samplesOld = true;
     ++stats.targetLoads;
     const uint32_t w = t.fbw * 64u;
     const PageTable &table = pageTable(t.psm);
@@ -742,8 +851,82 @@ Fnr3GlBackend::Depth &Fnr3GlBackend::GetDepth(const GSZbufReg &zbuf, uint32_t fb
     return *m_depths.back();
 }
 
+// FNR3-MSAA: tex gets what was drawn into the samples.
+void Fnr3GlBackend::Settle(Target &t)
+{
+    if (!t.samplesNew)
+        return;
+    t.samplesNew = false;
+    BindTarget(t, nullptr);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, t.sampleFbos.begin()->second);
+    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbos[0]);
+    gl.Disable(GL_SCISSOR_TEST);
+    const GLint w = fpx(t.fbw * 64u), h = fpx(kTargetHeight);
+    gl.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gl.Enable(GL_SCISSOR_TEST);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, t.fbos[0]);
+    m_slots[kSlotFbo] = t.fbos[0];
+}
+
+void Fnr3GlBackend::BindForDrawing(Target &t, Depth *depth)
+{
+    if (!hasSamples(t.fbw, t.psm))
+    {
+        BindTarget(t, depth);
+        return;
+    }
+    if (depth && !depth->samples)
+        depth->samples = sampleBuffer(sixteen(depth->psm) ? kDepth16 : kDepth24, depth->fbw);
+    if (!g_samplesInTile && !t.samples)
+        t.samples = sampleBuffer(GL_RGBA8, t.fbw);
+    GLuint &fbo = t.sampleFbos[depth ? depth->samples : 0u];
+    const bool made = fbo == 0u;
+    if (made)
+    {
+        gl.GenFramebuffers(1, &fbo);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+        if (g_samplesInTile)
+            g_ms.FramebufferTexture2DMultisample(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0, g_samples);
+        else
+            g_ms.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, kRenderbuffer, t.samples);
+        if (depth)
+            g_ms.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, kRenderbuffer, depth->samples);
+        if (const GLenum status = gl.CheckFramebufferStatus(GL_FRAMEBUFFER); status != GL_FRAMEBUFFER_COMPLETE)
+        {
+            std::fprintf(stderr, "[fnr3:msaa] buffer with samples not usable: %x, off\n", status);
+            g_samples = 0;
+            m_slots[kSlotFbo] = ~0ull;
+            BindTarget(t, depth);
+            return;
+        }
+        m_slots[kSlotFbo] = fbo;
+    }
+    if (!g_samplesInTile && t.samplesOld)
+    {
+        const GLuint into = fbo;
+        BindTarget(t, nullptr);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, t.fbos[0]);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, into);
+        gl.Disable(GL_SCISSOR_TEST);
+        const GLint w = fpx(t.fbw * 64u), h = fpx(kTargetHeight);
+        gl.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        gl.Enable(GL_SCISSOR_TEST);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, into);
+        m_slots[kSlotFbo] = into;
+        t.samplesOld = false;
+    }
+    else if (!made && Changed(kSlotFbo, fbo))
+    {
+        gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+        ++stats.fboSwitches;
+    }
+    t.samplesNew = !g_samplesInTile;
+}
+
 void Fnr3GlBackend::BindTarget(Target &t, Depth *depth)
 {
+    if (t.samplesNew)
+        Settle(t);
     const GLuint depthTex = depth ? depth->tex : 0u;
     GLuint &fbo = t.fbos[depthTex];
     if (fbo)
@@ -778,7 +961,7 @@ GLuint Fnr3GlBackend::DecodeTexture(const GSDrawState &s, uint32_t &w, uint32_t 
     const bool isIndexed = indexed8(psm) || indexed4(psm);
 
     const Pages pages = Span(tex.tbp0, bw, psm, 0u, 0u, w - 1u, h - 1u);
-    CpuWillRead(pages);
+    TakeBack(pages);
     uint32_t clut[256];
     bool haveClut = false;
     const auto needClut = [&]()
@@ -832,6 +1015,22 @@ GLuint Fnr3GlBackend::DecodeTexture(const GSDrawState &s, uint32_t &w, uint32_t 
     const bool wholeBlocks = !(psm == GS_PSM_T8H || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH);
     if (wholeBlocks)
     {
+        if (pageHashes() && (tex.tbp0 & 31u) == 0u && w % table.w == 0u && h % table.h == 0u) // FNR3-PAGEHASH: whole pages
+        {
+            const uint32_t stride = std::max(1u, bw * 64u / table.w);
+            content = mix(look, 0x9A6E5ull);
+            for (uint32_t y = 0; y < h / table.h; ++y)
+                for (uint32_t x = 0; x < w / table.w; ++x)
+                    content = mix(content + 1u, PageHash((tex.tbp0 / 32u + y * stride + x) & 511u));
+        }
+        else if (pageHashes() && (pages & ~g_waiting).none()) // a piece of what the sprites made: no need to bring it into memory to know it
+        {
+            content = mix(mix(look, 0x9A6E6ull), (static_cast<uint64_t>(tex.tbp0) << 8) | bw);
+            forPages(pages, [&](uint32_t p) { content = mix(content + 1u, PageHash(p)); });
+        }
+        else
+        {
+        Fill(pages);
         const uint32_t blockW = psm == GS_PSM_T4 ? 32u : psm == GS_PSM_T8 || sixteen(psm) ? 16u : 8u;
         const uint32_t blockH = psm == GS_PSM_T4 || psm == GS_PSM_T8 ? 16u : 8u;
         const uint32_t stride = std::max(1u, bw * 64u / table.w), shift = psm == GS_PSM_T4 ? 9u : 8u;
@@ -856,6 +1055,7 @@ GLuint Fnr3GlBackend::DecodeTexture(const GSDrawState &s, uint32_t &w, uint32_t 
                 }
             }
         content = mix(mix(mix(h1, h2), h3), h4);
+        }
         if (auto it = m_textureCache.find(content); it != m_textureCache.end() && it->second.tex)
         {
             use.versionSum = version;
@@ -866,6 +1066,7 @@ GLuint Fnr3GlBackend::DecodeTexture(const GSDrawState &s, uint32_t &w, uint32_t 
             return use.tex;
         }
     }
+    Fill(pages);
     if (isIndexed)
     {
         m_indices.resize(static_cast<size_t>(w) * h);
@@ -989,6 +1190,8 @@ Fnr3GlBackend::Bound Fnr3GlBackend::BindTexture(const GSDrawState &s, const Targ
         bound.w = t->fbw * 64u;
         bound.h = kTargetHeight;
         bound.tex = t->tex;
+        if (t->samplesNew)
+            Settle(*t);
         if (t.get() == &drawTarget)
         {
             // A picture that samples itself reads a copy.
@@ -1034,9 +1237,11 @@ Fnr3GlBackend::Program &Fnr3GlBackend::GetProgram(uint32_t key)
         defs += "#define TARGET_TEXTURE\n";
     if ((key & kTargetTexture) && fine())
         defs += "#define FINE_TARGET\n";
+    // FNR3-MSAA: at an edge the place in the texture is taken inside the triangle, not beside it
+    const std::string edge = g_samples != 0 ? "#define EDGE centroid\n" : "#define EDGE\n";
     auto compile = [&](GLenum type, const char *body)
     {
-        const std::string text = head + defs + body;
+        const std::string text = head + edge + defs + body;
         const char *src = text.c_str();
         const GLuint id = gl.CreateShader(type);
         gl.ShaderSource(id, 1, &src, nullptr);
@@ -1137,17 +1342,27 @@ void Fnr3GlBackend::Submit(const GSPrimitiveBatch &batch)
             if (x0 >= 0 && y0 >= 0 && x1 >= x0 && y1 >= y0)
                 whole = WholePages(c.frame.fbp * 32u, std::max<uint32_t>(c.frame.fbw, 1u), c.frame.psm, x0, y0, x1, y1);
         }
-        CpuWrote(Span(c.frame.fbp * 32u, std::max<uint32_t>(c.frame.fbw, 1u), c.frame.psm, c.scissor.x0, c.scissor.y0,
-                      std::max(c.scissor.x0, c.scissor.x1), std::max(c.scissor.y0, c.scissor.y1)), whole);
+        const Pages target = Span(c.frame.fbp * 32u, std::max<uint32_t>(c.frame.fbw, 1u), c.frame.psm, c.scissor.x0, c.scissor.y0,
+                                  std::max(c.scissor.x0, c.scissor.x1), std::max(c.scissor.y0, c.scissor.y1));
+        Pages same; // FNR3-PAGEHASH: known now, and nothing is written before the sprite has looked at it
+        forPages(target, [&](uint32_t p) { same[p] = g_pageHashVersion[p] == m_pageVersion[p]; });
+        CpuWrote(target, whole, false);
         ResolveClut();
+        forPages(same, [&](uint32_t p)
+                 {
+                     if (g_pageHashVersion[p] != 0u) // 0: a picture was read back into it
+                         g_pageHashVersion[p] = m_pageVersion[p]; });
+        g_spriteKnown.reset();
         if (!FastSprite(batch))
         {
+            Fill(g_waiting);
             m_cpu.Submit(batch);
             ++stats.slowSprites;
             NoteSlowSprite(batch);
         }
         else
             m_cpu.TextureFlush();
+        forPages(target & ~g_spriteKnown, [&](uint32_t p) { g_pageHashVersion[p] = 0u; });
         stats.cpuMs += nowMs() - t0;
         return;
     }
@@ -1298,6 +1513,95 @@ bool Fnr3GlBackend::FastSprite(const GSPrimitiveBatch &batch)
         columns[static_cast<size_t>(x - left)] = {((u / src.w) * 32u) << srcShift, u % src.w};
     }
     const uint32_t mask = c.frame.fbmsk;
+    // FNR3-MEMO: every kind of these sprites. What it covers is kept in whole pages; when it does not fill them (or reads what is
+    // there), their old contents are part of what went in.
+    static const bool s_memo = [] { const char *e = std::getenv("PS2X_SPRITE_MEMO"); return !e || e[0] != '0'; }();
+    uint64_t memoKey = 0;
+    Pages memoPages;
+    if (s_memo)
+    {
+        uint32_t w = 0, h = 0;
+        for (int x = left; x <= right; ++x)
+            w = std::max(w, texel(u0, u1, x - x0, spanX, s.textureWidth, wms) + 1u);
+        for (int y = top; y <= bottom; ++y)
+            h = std::max(h, texel(t0, t1, y - y0, spanY, s.textureHeight, wmt) + 1u);
+        const uint32_t bw = std::max<uint32_t>(tex.tbw, 1u), fbw = std::max<uint32_t>(c.frame.fbw, 1u);
+        const Pages sourcePages = Span(tex.tbp0, bw, tex.psm, 0u, 0u, w - 1u, h - 1u);
+        memoPages = Span(c.frame.fbp * 32u, fbw, GS_PSM_CT32, static_cast<uint32_t>(left), static_cast<uint32_t>(top), static_cast<uint32_t>(right), static_cast<uint32_t>(bottom));
+        const bool fills = ((left | (right + 1)) & 63) == 0 && ((top | (bottom + 1)) & 31) == 0;
+        const uint32_t how[] = {tex.psm, tex.tbp0 & 31u, bw, w, h, s.textureWidth, s.textureHeight, wms, wmt, v0.u, v0.v, v1.u, v1.v,
+                                static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(spanX), static_cast<uint32_t>(spanY),
+                                static_cast<uint32_t>(left), static_cast<uint32_t>(right), static_cast<uint32_t>(top), static_cast<uint32_t>(bottom), fbw, add ? 1u : 0u, mask,
+                                (sourcePages & memoPages).any() ? ((tex.tbp0 >> 5) - c.frame.fbp) & 511u : 1024u}; // reading its own target: where matters
+        memoKey = hashBytes(how, sizeof(how), 0x5EED0F5B12ull);
+        const auto inOrder = [](const Pages &pages, uint32_t first, auto &&f) // counted from the first page of the picture
+        {
+            for (uint32_t i = 0, todo = static_cast<uint32_t>(pages.count()); todo != 0u && i < 512u; ++i)
+                if (const uint32_t page = (first + i) & 511u; pages.test(page))
+                {
+                    f(i, page);
+                    --todo;
+                }
+        };
+        inOrder(sourcePages, tex.tbp0 >> 5, [&](uint32_t i, uint32_t page) { memoKey = mix(memoKey + i, PageHash(page)); });
+        if (tex.psm != GS_PSM_CT32)
+            memoKey = hashBytes(clut, tex.psm == GS_PSM_T4 ? 64u : 1024u, memoKey);
+        if (add || mask || !fills)
+            inOrder(memoPages, c.frame.fbp, [&](uint32_t i, uint32_t page) { memoKey = mix(memoKey + 0x1000u + i, PageHash(page)); });
+        if (const auto known = g_spriteMemo.find(memoKey); known != g_spriteMemo.end() && known->second.bytes->size() == memoPages.count() * 8192u)
+        {
+            const std::shared_ptr<std::vector<uint8_t>> &bytes = known->second.bytes;
+            size_t in = 0;
+            const uint64_t *number = known->second.pages.data();
+            inOrder(memoPages, c.frame.fbp, [&](uint32_t, uint32_t page)
+                    {
+                        if (pageHashes())
+                        {
+                            g_waitingPages[page] = {bytes, in};
+                            g_waiting.set(page);
+                        }
+                        else
+                            std::memcpy(m_vram + static_cast<size_t>(page) * 8192u, bytes->data() + in, 8192u);
+                        in += 8192u;
+                        g_pageHash[page] = *number++;
+                        g_pageHashVersion[page] = m_pageVersion[page]; });
+            g_spriteKnown = memoPages;
+            known->second.lastUse = ++g_spriteMemoClock;
+            ++g_spriteMemoHits;
+            return true;
+        }
+    }
+    const auto keepResult = [&]()
+    {
+        if (!s_memo)
+            return;
+        SpriteMemo &keep = g_spriteMemo[memoKey];
+        g_spriteMemoBytes -= keep.bytes->size();
+        keep.bytes = std::make_shared<std::vector<uint8_t>>(memoPages.count() * 8192u); // the old one may still be waited for
+        keep.pages.clear();
+        ++g_spriteMemoNew;
+        uint8_t *out = keep.bytes->data();
+        for (uint32_t i = 0; i < 512u; ++i)
+            if (const uint32_t page = (c.frame.fbp + i) & 511u; memoPages.test(page))
+            {
+                std::memcpy(out, m_vram + static_cast<size_t>(page) * 8192u, 8192u);
+                out += 8192u;
+                g_pageHashVersion[page] = 0u;
+                keep.pages.push_back(PageHash(page));
+            }
+        g_spriteKnown = memoPages;
+        keep.lastUse = ++g_spriteMemoClock;
+        g_spriteMemoBytes += keep.bytes->size();
+        while (g_spriteMemo.size() > 1u && (g_spriteMemo.size() > 320u || g_spriteMemoBytes > (30u << 20))) // the longest unused go
+        {
+            auto oldest = g_spriteMemo.begin();
+            for (auto it = g_spriteMemo.begin(); it != g_spriteMemo.end(); ++it)
+                if (it->second.lastUse < oldest->second.lastUse)
+                    oldest = it;
+            g_spriteMemoBytes -= oldest->second.bytes->size();
+            g_spriteMemo.erase(oldest);
+        }
+    };
     // FNR3-SIMD: whole 8x2 pixel groups, nothing drawn into its own source: first the source rows, then 16 pixels at once.
     if (((left | (right + 1)) & 7) == 0 && ((top | (bottom + 1)) & 1) == 0 && tex.psm != GS_PSM_T4)
     {
@@ -1319,42 +1623,7 @@ bool Fnr3GlBackend::FastSprite(const GSPrimitiveBatch &batch)
              Span(c.frame.fbp * 32u, fbw, GS_PSM_CT32, static_cast<uint32_t>(left), static_cast<uint32_t>(top), static_cast<uint32_t>(right), static_cast<uint32_t>(bottom)))
                 .none())
         {
-            // FNR3-MEMO: whole pages of the target only, so nothing beside the sprite is in what is kept.
-            static const bool s_memo = [] { const char *e = std::getenv("PS2X_SPRITE_MEMO"); return !e || e[0] != '0'; }();
-            const bool memo = s_memo && ((left | (right + 1)) & 63) == 0 && ((top | (bottom + 1)) & 31) == 0;
-            uint64_t memoKey = 0;
-            Pages memoPages;
-            if (memo)
-            {
-                const Pages sourcePages = Span(tex.tbp0, bw, tex.psm, 0u, 0u, w - 1u, h - 1u);
-                memoPages = Span(c.frame.fbp * 32u, fbw, GS_PSM_CT32, static_cast<uint32_t>(left), static_cast<uint32_t>(top), static_cast<uint32_t>(right), static_cast<uint32_t>(bottom));
-                const uint32_t how[] = {tex.psm, tex.tbp0 & 31u, bw, w, h, s.textureWidth, s.textureHeight, wms, wmt, v0.u, v0.v, v1.u, v1.v,
-                                        static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(spanX), static_cast<uint32_t>(spanY),
-                                        static_cast<uint32_t>(left), static_cast<uint32_t>(right), static_cast<uint32_t>(top), static_cast<uint32_t>(bottom), fbw, add ? 1u : 0u, mask};
-                memoKey = hashBytes(how, sizeof(how), 0x5EED0F5B12ull);
-                for (uint32_t i = 0; i < 512u; ++i)
-                    if (const uint32_t page = ((tex.tbp0 >> 5) + i) & 511u; sourcePages.test(page))
-                        memoKey = hashBytes(m_vram + static_cast<size_t>(page) * 8192u, 8192u, mix(memoKey, i));
-                if (tex.psm == GS_PSM_T8)
-                    memoKey = hashBytes(clut, sizeof(clut), memoKey);
-                if (add || mask)
-                    for (uint32_t i = 0; i < 512u; ++i)
-                        if (const uint32_t page = (c.frame.fbp + i) & 511u; memoPages.test(page))
-                            memoKey = hashBytes(m_vram + static_cast<size_t>(page) * 8192u, 8192u, mix(memoKey, 0x1000u + i));
-                if (const auto known = g_spriteMemo.find(memoKey); known != g_spriteMemo.end() && known->second.bytes.size() == memoPages.count() * 8192u)
-                {
-                    const uint8_t *in = known->second.bytes.data();
-                    for (uint32_t i = 0; i < 512u; ++i)
-                        if (const uint32_t page = (c.frame.fbp + i) & 511u; memoPages.test(page))
-                        {
-                            std::memcpy(m_vram + static_cast<size_t>(page) * 8192u, in, 8192u);
-                            in += 8192u;
-                        }
-                    known->second.lastUse = ++g_spriteMemoClock;
-                    ++g_spriteMemoHits;
-                    return true;
-                }
-            }
+            Fill(g_waiting);
             uint32_t pitch = 0;
             if (tex.psm == GS_PSM_T8)
                 linearT8(m_vram, tex.tbp0, bw, w, h, m_spriteBytes, pitch);
@@ -1409,33 +1678,12 @@ bool Fnr3GlBackend::FastSprite(const GSPrimitiveBatch &batch)
                     }
                 }
             }
-            if (memo) // FNR3-MEMO: keep the result; the longest unused go when there are many
-            {
-                SpriteMemo &keep = g_spriteMemo[memoKey];
-                g_spriteMemoBytes -= keep.bytes.size();
-                keep.bytes.resize(memoPages.count() * 8192u);
-                uint8_t *out = keep.bytes.data();
-                for (uint32_t i = 0; i < 512u; ++i)
-                    if (const uint32_t page = (c.frame.fbp + i) & 511u; memoPages.test(page))
-                    {
-                        std::memcpy(out, m_vram + static_cast<size_t>(page) * 8192u, 8192u);
-                        out += 8192u;
-                    }
-                keep.lastUse = ++g_spriteMemoClock;
-                g_spriteMemoBytes += keep.bytes.size();
-                while (g_spriteMemo.size() > 1u && (g_spriteMemo.size() > 160u || g_spriteMemoBytes > (20u << 20)))
-                {
-                    auto oldest = g_spriteMemo.begin();
-                    for (auto it = g_spriteMemo.begin(); it != g_spriteMemo.end(); ++it)
-                        if (it->second.lastUse < oldest->second.lastUse)
-                            oldest = it;
-                    g_spriteMemoBytes -= oldest->second.bytes.size();
-                    g_spriteMemo.erase(oldest);
-                }
-            }
+            keepResult();
             return true;
         }
     }
+    ++g_spritePlain;
+    Fill(g_waiting);
     std::vector<uint32_t> row(columns.size());
     for (int y = top; y <= bottom; ++y)
     {
@@ -1474,6 +1722,7 @@ bool Fnr3GlBackend::FastSprite(const GSPrimitiveBatch &batch)
                    std::memcpy(m_vram + at, &pixel, 4);
                });
     }
+    keepResult();
     return true;
 }
 
@@ -1503,7 +1752,8 @@ void Fnr3GlBackend::BuildVertices(const GSDrawState &s, const GSPrimitiveBatch &
     const float shift = compareMode ? 0.0f : (0.5f - kNudge) / g_res;
     if (kind == GS_PRIM_SPRITE && !compareMode)
     {
-        const float x0 = v[0].x - ofx, y0 = v[0].y - ofy, x1 = v[1].x - ofx, y1 = v[1].y - ofy;
+        float x0 = v[0].x - ofx;
+        const float y0 = v[0].y - ofy, x1 = v[1].x - ofx, y1 = v[1].y - ofy;
         float s0, t0, s1, t1;
         if (s.prim.fst)
         {
@@ -1542,12 +1792,29 @@ void Fnr3GlBackend::BuildVertices(const GSDrawState &s, const GSPrimitiveBatch &
             return true;
         };
         const bool strips = fine() && s.prim.tme && std::fabs(x1 - x0) <= 40.0f;
-        if (!strips || !inside(x0, x1, s0, s1))
+        // FNR3-SEAM: the game copies its finished picture to the screen in 20 strips and squeezes 32 pixels into 32.5: at every
+        // 32nd pixel a piece of the picture is missing, which shows as faint upright lines. So across, they are copied 1:1.
+        const bool screenCopy = s.prim.tme && s.prim.fst && s.context.tex0.tbw == 10u && x1 - x0 == 32.5f && s1 - s0 == 32.0f && s0 == x0 + 0.5f;
+        if (screenCopy)
+        {
+            x0 += 0.5f;
+            s0 += shift;
+            s1 += shift;
+        }
+        else if (!strips || !inside(x0, x1, s0, s1))
         {
             s0 -= ds;
             s1 -= ds;
         }
-        if (!strips || !inside(y0, y1, t0, t1))
+        // FNR3-SHARP: down, the game reads between two lines (it hid the flicker of old televisions), which makes the picture soft.
+        // Copied 1:1 it is sharp. PS2X_SHARP=0: as the PS2.
+        static const bool s_sharp = [] { const char *e = std::getenv("PS2X_SHARP"); return !e || e[0] != '0'; }();
+        if (screenCopy && s_sharp && y1 - y0 == t1 - t0)
+        {
+            t0 += shift;
+            t1 += shift;
+        }
+        else if (!strips || !inside(y0, y1, t0, t1))
         {
             t0 -= dt;
             t1 -= dt;
@@ -1788,6 +2055,7 @@ void Fnr3GlBackend::DrawVertices(const GSDrawState &s, uint32_t firstVertex, siz
     target.owned |= pages;
     target.lastDraw = m_nextVersion + 1u;
     const uint64_t version = ++m_nextVersion;
+    Fill(pages);
     forPages(pages, [&](uint32_t p) { m_pageVersion[p] = version; });
 
     if (date)
@@ -1801,7 +2069,7 @@ void Fnr3GlBackend::DrawVertices(const GSDrawState &s, uint32_t firstVertex, siz
         if (s.prim.tme)
             BindTex(kept);
     }
-    BindTarget(target, depth);
+    BindForDrawing(target, depth);
     if (Changed(kSlotViewport, width))
         gl.Viewport(0, 0, fpx(width), fpx(kTargetHeight));
     if (Changed(kSlotScissor, (static_cast<uint64_t>(c.scissor.x0) << 48) | (static_cast<uint64_t>(c.scissor.y0) << 32) | (sx1 << 16) | sy1))
@@ -1980,6 +2248,7 @@ void Fnr3GlBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 {
     FlushDraws();
     m_vram = vram;
+    g_waiting.reset();
     m_vramSize = vramSize;
     m_cpu.Initialize(vram, vramSize);
     for (auto &t : m_targets)
@@ -1994,6 +2263,7 @@ void Fnr3GlBackend::Reset()
 {
     FlushDraws();
     m_palette = {};
+    Fill(g_waiting);
     m_cpu.Reset();
 }
 
@@ -2014,6 +2284,8 @@ void Fnr3GlBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
     FlushDraws();
     // FNR3-LAZY
     const uint32_t page = (tex0.cbp >> 5) & 511u;
+    if (g_waiting.test(page))
+        Fill(g_waiting);
     if (lazyClut && tex0.cld == 1u && indexed8(tex0.psm) && tex0.cpsm == GS_PSM_CT32 && tex0.csm == 0u && (tex0.csa & 15u) == 0u && (tex0.cbp & 31u) <= 28u &&
         std::none_of(m_targets.begin(), m_targets.end(), [page](const auto &t) { return t->owned.test(page); }))
     {
@@ -2072,6 +2344,7 @@ void Fnr3GlBackend::TextureFlush() { m_cpu.TextureFlush(); }
 void Fnr3GlBackend::Sync(GSSyncReason reason)
 {
     FlushDraws();
+    Fill(g_waiting);
     m_cpu.Sync(reason);
 }
 
@@ -2161,14 +2434,16 @@ void Fnr3GlBackend::TakePicture(int index, PresentationFrame &out)
 }
 
 // FNR3-SHARE
-void Fnr3GlBackend::SharePicture(Target &t, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+void Fnr3GlBackend::SharePicture(Target &t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t tick)
 {
     int index = 0;
     {
         std::lock_guard<std::mutex> lock(m_sharedMutex);
+        if (m_sharedWaiting.size() >= 3u) // nobody takes them (window minimised)
+            m_sharedWaiting.pop_front();
         do
             m_sharedNext = (m_sharedNext + 1) % kShared;
-        while (m_sharedNext == m_sharedHeld || m_sharedNext == m_sharedLatest);
+        while (m_sharedNext == m_sharedHeld || m_sharedNext == m_sharedBefore || std::find(m_sharedWaiting.begin(), m_sharedWaiting.end(), m_sharedNext) != m_sharedWaiting.end());
         index = m_sharedNext;
     }
     SharedPicture &p = m_shared[index];
@@ -2201,17 +2476,51 @@ void Fnr3GlBackend::SharePicture(Target &t, uint32_t x, uint32_t y, uint32_t w, 
     p.w = static_cast<uint32_t>(fpx(w));
     p.h = static_cast<uint32_t>(fpx(h));
     p.ready = ready;
-    m_sharedLatest = index;
+    static uint64_t s_serial = 0; // under the lock
+    p.serial = ++s_serial;
+    p.tick = tick;
+    m_sharedWaiting.push_back(index);
     m_sharedValid = true;
 }
 
-Fnr3GlBackend::SharedPicture Fnr3GlBackend::AcquireShared()
+// FNR3-EVEN: the game's clock and the screen's clock are two clocks. Showing simply the newest picture went wrong whenever the two came
+// close to each other: a picture that was a hair late stayed twice as long and the next one was never seen, several times a second for
+// a while. Now the pictures wait in line, and each one stays for as many vblanks as the game gave it. After the first late picture one
+// is always in reserve, so small delays no longer show. PS2X_EVEN=0: as before.
+Fnr3GlBackend::SharedPicture Fnr3GlBackend::AcquireShared(double now, double refresh)
 {
+    static const bool s_even = [] { const char *e = std::getenv("PS2X_EVEN"); return !e || e[0] != '0'; }();
     std::lock_guard<std::mutex> lock(m_sharedMutex);
     if (!m_sharedValid)
         return {};
-    m_sharedHeld = m_sharedLatest;
-    return m_shared[m_sharedLatest];
+    const auto take = [&]()
+    {
+        m_sharedBefore = m_sharedHeld;
+        m_sharedHeld = m_sharedWaiting.front();
+        m_sharedWaiting.pop_front();
+        m_sharedShownAt = now;
+    };
+    if (m_sharedWaiting.empty())
+        return m_sharedHeld >= 0 ? m_shared[m_sharedHeld] : SharedPicture{};
+    if (!s_even || m_sharedHeld < 0)
+    {
+        while (m_sharedWaiting.size() > 1u)
+            m_sharedWaiting.pop_front();
+        take();
+        return m_shared[m_sharedHeld];
+    }
+    const uint64_t from = m_shared[m_sharedHeld].tick, to = m_shared[m_sharedWaiting.front()].tick;
+    const double vblanks = to > from ? static_cast<double>(std::min<uint64_t>(to - from, 4u)) : 1.0;
+    double due = m_sharedShownAt + vblanks * (1000.0 / 60.0) - refresh * 0.5;
+    if (vblanks > 1.0 && m_sharedWaiting.size() >= 2u) // too far behind: this one leaves a refresh earlier
+        due -= refresh;
+    if (now >= due)
+    {
+        take();
+        if (m_sharedWaiting.size() >= 2u && vblanks <= 1.0) // the same at full speed: one is left out
+            take();
+    }
+    return m_shared[m_sharedHeld];
 }
 
 void Fnr3GlBackend::CaptureDisplay(const GSPresentationRequest &display, PresentationFrame &out)
@@ -2242,6 +2551,7 @@ void Fnr3GlBackend::CaptureDisplay(const GSPresentationRequest &display, Present
         {
             std::lock_guard<std::mutex> lock(m_sharedMutex);
             m_sharedValid = false;
+            m_sharedWaiting.clear();
         }
         PresentationFrame frame = Present(display);
         if (frame)
@@ -2268,7 +2578,7 @@ void Fnr3GlBackend::CaptureDisplay(const GSPresentationRequest &display, Present
     const double t0 = nowMs();
     if (sharePictures)
     {
-        SharePicture(*t, ox, oy, w, h);
+        SharePicture(*t, ox, oy, w, h, display.vsyncTick);
         stats.readMs += nowMs() - t0;
         return;
     }
@@ -2308,7 +2618,11 @@ bool Fnr3GlBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     return m_cpu.ClearFramebuffer(context, rgba);
 }
 
-uint32_t Fnr3GlBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) { return m_cpu.ConsumeLocalToHostBytes(dst, maxBytes); }
+uint32_t Fnr3GlBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
+{
+    Fill(g_waiting);
+    return m_cpu.ConsumeLocalToHostBytes(dst, maxBytes);
+}
 
 uint32_t Fnr3GlBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
@@ -2403,6 +2717,7 @@ void Fnr3GlThread::Loop()
     m_progress.notify_all();
     double busy = 0.0, last = nowMs();
     uint64_t memoBefore = 0;
+    uint64_t newBefore = 0, plainBefore = 0;
     Fnr3GlBackend::Stats before;
     uint64_t pictures = 0;
     for (;;)
@@ -2446,7 +2761,7 @@ void Fnr3GlThread::Loop()
             const double n = std::max<double>(1.0, static_cast<double>(pictures));
             std::fprintf(stderr,
                          "[perf:gpu] window=%.1fs thread_busy=%.2fs pictures=%llu | per picture: draws=%.0f new_textures=%.1f (%.2f ms) checked=%.0f "
-                         "(%.2f ms) cpu_sprites=%.0f (%.2f ms) drawing=%.2f ms vertices=%.2f ms read=%.2f ms take=%.2f ms uploads=%.2f ms (%.0f KB) clut=%.0f (%.2f ms) slow_sprites=%.1f fbo=%.0f kverts=%.1f readbacks=%.1f loads=%.1f cpu_pictures=%.2f unsupported=%.1f kept_sprites=%.1f\n",
+                         "(%.2f ms) cpu_sprites=%.0f (%.2f ms) drawing=%.2f ms vertices=%.2f ms read=%.2f ms take=%.2f ms uploads=%.2f ms (%.0f KB) clut=%.0f (%.2f ms) slow_sprites=%.1f fbo=%.0f kverts=%.1f readbacks=%.1f loads=%.1f cpu_pictures=%.2f unsupported=%.1f kept_sprites=%.1f new_sprites=%.1f plain_sprites=%.1f\n",
                          (t1 - last) / 1000.0, busy / 1000.0, static_cast<unsigned long long>(pictures), (s.gpuDraws - before.gpuDraws) / n,
                          (s.texDecodes - before.texDecodes) / n, (s.decodeMs - before.decodeMs) / n, (s.texRehash - before.texRehash) / n,
                          (s.hashMs - before.hashMs) / n, (s.cpuPrims - before.cpuPrims) / n, (s.cpuMs - before.cpuMs) / n, (s.drawMs - before.drawMs) / n,
@@ -2454,8 +2769,11 @@ void Fnr3GlThread::Loop()
                          (s.imageBytes - before.imageBytes) / n / 1024.0, (s.clutLoads - before.clutLoads) / n, (s.clutMs - before.clutMs) / n,
                          (s.slowSprites - before.slowSprites) / n, (s.fboSwitches - before.fboSwitches) / n, (s.vertices - before.vertices) / n / 1000.0,
                          (s.readbacks - before.readbacks) / n, (s.targetLoads - before.targetLoads) / n, (s.cpuPictures - before.cpuPictures) / n,
-                         (s.unsupported - before.unsupported) / n, static_cast<double>(g_spriteMemoHits - memoBefore) / n);
+                         (s.unsupported - before.unsupported) / n, static_cast<double>(g_spriteMemoHits - memoBefore) / n,
+                         static_cast<double>(g_spriteMemoNew - newBefore) / n, static_cast<double>(g_spritePlain - plainBefore) / n);
             memoBefore = g_spriteMemoHits;
+            newBefore = g_spriteMemoNew;
+            plainBefore = g_spritePlain;
             before = s;
             busy = 0.0;
             pictures = 0;

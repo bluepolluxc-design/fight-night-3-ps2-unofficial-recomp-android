@@ -27,6 +27,7 @@ namespace
 #include <vector> // FNR3-VIF1
 static std::mutex g_fnr3Vif1IrqMutex; // FNR3-VIF1
 static std::vector<uint32_t> g_fnr3Vif1IrqCodes; // FNR3-VIF1
+std::atomic<bool> g_fnr3Vif1CodesWaiting{false}; // FNR3-QUIET: there are codes; changed under the lock
 static bool g_fnr3Vif1Stalled = false; // FNR3-STALL
 static std::vector<uint8_t> g_fnr3Vif1Stash; // FNR3-STALL
 bool fnr3Vif1IsStalled() { std::lock_guard<std::mutex> l(g_fnr3Vif1IrqMutex); return g_fnr3Vif1Stalled; } // FNR3-STALL
@@ -43,6 +44,7 @@ std::vector<uint32_t> fnr3ConsumeVif1IrqCodes() // FNR3-VIF1
     std::lock_guard<std::mutex> lock(g_fnr3Vif1IrqMutex); // FNR3-VIF1
     std::vector<uint32_t> out; // FNR3-VIF1
     out.swap(g_fnr3Vif1IrqCodes); // FNR3-VIF1
+    g_fnr3Vif1CodesWaiting.store(false, std::memory_order_relaxed);
     return out; // FNR3-VIF1
 } // FNR3-VIF1
 
@@ -485,7 +487,7 @@ namespace fnr3gfx
                 if ((cmd & 0x80000000u) != 0u)
                 {
                     std::lock_guard<std::mutex> lock(g_fnr3Vif1IrqMutex);
-                    g_fnr3Vif1IrqCodes.push_back(cmd);
+                    g_fnr3Vif1IrqCodes.push_back(cmd); g_fnr3Vif1CodesWaiting.store(true, std::memory_order_release);
                     stallAfter = true;
                 }
                 if (opcode == VIF_STCYCL)
@@ -776,7 +778,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (!fnr3Worker)
             {
             std::lock_guard<std::mutex> fnr3Lock(g_fnr3Vif1IrqMutex); // FNR3-VIF1
-            g_fnr3Vif1IrqCodes.push_back(cmd); // FNR3-VIF1
+            g_fnr3Vif1IrqCodes.push_back(cmd); g_fnr3Vif1CodesWaiting.store(true, std::memory_order_release); // FNR3-VIF1
             fnr3StallAfter = true; // FNR3-STALL
             }
         } // FNR3-VIF1

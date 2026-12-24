@@ -478,6 +478,17 @@ if(PS2X_IS_ANDROID)
     )
 
     target_link_options(ps2EntryRunner PRIVATE "-Wl,--undefined=ANativeActivity_onCreate" "-Wl,-Bsymbolic")
+    # FNR3-ORDER: about 100,000 converted functions; the ones a fight uses are put next to each other, so the processor finds them
+    # in its caches. The list comes from the profiler (busiest first).
+    set(PS2X_FUNCTION_ORDER "${CMAKE_CURRENT_SOURCE_DIR}/fnr3_function_order.txt")
+    if(EXISTS "${PS2X_FUNCTION_ORDER}")
+        target_link_options(ps2EntryRunner PRIVATE "-Wl,--symbol-ordering-file=${PS2X_FUNCTION_ORDER}" "-Wl,--no-warn-symbol-ordering")
+        set_property(TARGET ps2EntryRunner APPEND PROPERTY LINK_DEPENDS "${PS2X_FUNCTION_ORDER}")
+    endif()
+    # FNR3-LTO: the runtime and the sound processor are optimized as one piece (the converted functions stay as they are).
+    target_compile_options(ps2_runtime PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-flto=thin>)
+    target_compile_options(ps2_iop PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-flto=thin>)
+    target_link_options(ps2EntryRunner PRIVATE -flto=thin)
 else()
     add_executable(ps2EntryRunner
         ${RUNNER_SRC_FILES}

@@ -11,6 +11,60 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include <memory>
+
+std::atomic<bool> g_fnr3DmacCausesWaiting{false}; // FNR3-QUIET: a finished transfer waits for its handler; changed under the lock
+
+// FNR3-IOREGS: the hardware registers in a plain table instead of a hash map; the game reads and writes them all the time. The class keeps
+// its map (its header is part of every converted function), only this file uses the registers. "There" means as in the map: used once.
+namespace
+{
+    class Fnr3IoRegisters
+    {
+    public:
+        struct Entry
+        {
+            uint32_t second = 0;
+            bool there = false;
+        };
+        uint32_t &operator[](uint32_t address)
+        {
+            if ((address & 0xFFFF0003u) == 0x10000000u)
+            {
+                Entry &e = m_table[(address & 0xFFFFu) >> 2u];
+                e.there = true;
+                return e.second;
+            }
+            Entry &e = m_others[address];
+            e.there = true;
+            return e.second;
+        }
+        Entry *find(uint32_t address)
+        {
+            if ((address & 0xFFFF0003u) == 0x10000000u)
+            {
+                Entry &e = m_table[(address & 0xFFFFu) >> 2u];
+                return e.there ? &e : nullptr;
+            }
+            const auto it = m_others.find(address);
+            return it != m_others.end() ? &it->second : nullptr;
+        }
+        Entry *end() const { return nullptr; }
+        size_t count(uint32_t address) { return find(address) ? 1u : 0u; }
+        void clear()
+        {
+            for (Entry &e : m_table)
+                e = {};
+            m_others.clear();
+        }
+
+    private:
+        Entry m_table[0x4000]{};
+        std::unordered_map<uint32_t, Entry> m_others;
+    };
+    Fnr3IoRegisters g_fnr3IoRegisters;
+}
+#define m_ioRegisters g_fnr3IoRegisters
 
 namespace
 {
@@ -2401,6 +2455,7 @@ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
+    g_fnr3DmacCausesWaiting.store(true, std::memory_order_release);
 }
 
 std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
@@ -2408,6 +2463,7 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     std::vector<uint32_t> causes;
     causes.swap(m_completedDmacCauses);
+    g_fnr3DmacCausesWaiting.store(false, std::memory_order_relaxed);
     return causes;
 }
 

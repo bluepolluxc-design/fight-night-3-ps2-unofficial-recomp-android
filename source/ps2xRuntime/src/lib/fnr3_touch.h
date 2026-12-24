@@ -12,10 +12,10 @@
 
 namespace fnr3touch
 {
-    enum Layout { Punches = 0, PunchStick = 1, AllButtons = 2 };
+    enum Layout { Punches = 0, PunchStick = 1, AllButtons = 2, Menu = 3, kLayouts = 4 }; // Menu: chosen by the game, not by the player
     enum Punch : int8_t { None = -1, LeftHook, RightHook, LeftStraight, RightStraight, LeftUpper, RightUpper };
     // our own icons, in the order of the picture in fnr3_icons.h
-    enum Icon : int8_t { NoIcon = -1, HookL, HookR, StraightL, StraightR, UpperL, UpperR, Star, Shield, Grab, LeanMan, Swap, Bars, Eye, EyeOff, Sliders = 20 };
+    enum Icon : int8_t { NoIcon = -1, HookL, HookR, StraightL, StraightR, UpperL, UpperR, Star, Shield, Grab, LeanMan, Swap, Bars, Eye, EyeOff, Sliders = 20, Heads = 28, ArmsUp = 32 };
     enum Special : uint16_t { NotSpecial = 0, HideKey = 1, EditKey = 2 };
 
     // PS2 buttons
@@ -49,6 +49,9 @@ namespace fnr3touch
         {0, LeftUpper, UpperL, nullptr, 0, true, true, 0.325f, 0.694f, 0.190f, 0.190f},
         {0, RightUpper, UpperR, nullptr, 0, true, true, 0.115f, 0.694f, 0.190f, 0.190f},
         {CROSS, None, Star, nullptr, CROSS, true, true, 0.220f, 0.885f, 0.185f, 0.185f},
+        // new ones go to the end: the player's own places are saved by number
+        {CIRCLE, None, Heads, nullptr, CIRCLE, true, true, 0.415f, 0.905f, 0.140f, 0.140f}, // the illegal blow (head butt, elbow, ...)
+        {SQUARE, None, ArmsUp, nullptr, SQUARE, false, true, 0.595f, 0.085f, 0.115f, 0.115f}, // the taunt
     };
     constexpr Control kPunchStick[] = {
         {L1, None, LeanMan, nullptr, 0, false, false, 0.215f, 0.105f, 0.31f, 0.134f},
@@ -58,7 +61,9 @@ namespace fnr3touch
         {START, None, Bars, nullptr, 0, false, true, 0.470f, 0.075f, 0.092f, 0.092f},
         {0, None, Eye, nullptr, 0, true, true, 0.470f, 0.075f, 0.092f, 0.092f, HideKey},
         {0, None, Sliders, nullptr, 0, true, true, 0.580f, 0.075f, 0.092f, 0.092f, EditKey},
-        {CROSS, None, Star, nullptr, CROSS, true, true, 0.222f, 0.340f, 0.205f, 0.205f},
+        {CROSS, None, Star, nullptr, CROSS, true, true, 0.222f, 0.278f, 0.175f, 0.175f}, // above the other boxer's percentage (healing)
+        {CIRCLE, None, Heads, nullptr, CIRCLE, true, true, 0.415f, 0.278f, 0.150f, 0.150f},
+        {SQUARE, None, ArmsUp, nullptr, SQUARE, false, true, 0.595f, 0.085f, 0.115f, 0.115f},
     };
     constexpr Control kAllButtons[] = {
         {L1, None, NoIcon, "L1", 0, false, false, 0.115f, 0.085f, 0.17f, 0.105f},
@@ -74,6 +79,19 @@ namespace fnr3touch
         {SQUARE, None, NoIcon, nullptr, SQUARE, true, true, 0.325f, 0.34f, 0.130f, 0.130f},
         {CIRCLE, None, NoIcon, nullptr, CIRCLE, true, true, 0.095f, 0.34f, 0.130f, 0.130f},
     };
+    // FNR3-MENU: in the game's menus. Its text is at the top left, in lists on the left and along the bottom, so the buttons stay at the
+    // edges: arrows on the left, the four signs in one column on the right (the menus name them), the rest small at the top right.
+    constexpr Control kMenu[] = {
+        {START, None, NoIcon, "START", 0, true, false, 0.115f, 0.075f, 0.18f, 0.080f},
+        {R1, None, NoIcon, "R1", 0, true, false, 0.265f, 0.075f, 0.105f, 0.080f},
+        {L1, None, NoIcon, "L1", 0, true, false, 0.375f, 0.075f, 0.105f, 0.080f},
+        {0, None, Eye, nullptr, 0, true, true, 0.480f, 0.075f, 0.092f, 0.092f, HideKey},
+        {0, None, Sliders, nullptr, 0, true, true, 0.590f, 0.075f, 0.092f, 0.092f, EditKey},
+        {CIRCLE, None, NoIcon, nullptr, CIRCLE, true, true, 0.125f, 0.320f, 0.115f, 0.115f},
+        {SQUARE, None, NoIcon, nullptr, SQUARE, true, true, 0.125f, 0.455f, 0.115f, 0.115f},
+        {TRIANGLE, None, NoIcon, nullptr, TRIANGLE, true, true, 0.125f, 0.605f, 0.140f, 0.140f},
+        {CROSS, None, NoIcon, nullptr, CROSS, true, true, 0.125f, 0.790f, 0.180f, 0.180f},
+    };
     constexpr float kArrowsX = 0.21f, kArrowsY = 0.34f, kArrowsR = 0.18f; // only with all buttons
 
     // One layout with the player's own changes. Places of controls: x from their own edge, as in the tables.
@@ -81,25 +99,35 @@ namespace fnr3touch
     {
         Control controls[16];
         int count;
-        bool arrows, punchStick, floating; // floating: a stick starts where the finger lands
+        bool arrows;
+        int sticks;    // 0: none, 1: the left one, 2: both
+        bool floating; // a stick starts where the finger lands
         float stickX[2], stickY[2], stickR[2]; // left and right, x from its own edge
         float arrowsX, arrowsY, arrowsR;
     };
     template <int N>
-    Look standard(const Control (&controls)[N], bool arrows, bool punchStick, bool floating, float x, float y, float r)
+    Look standard(const Control (&controls)[N], bool arrows, int sticks, bool floating, float x, float y, float r)
     {
         static_assert(N <= 16);
-        Look l{{}, N, arrows, punchStick, floating, {x, x}, {y, y}, {r, r}, kArrowsX, kArrowsY, kArrowsR};
+        Look l{{}, N, arrows, sticks, floating, {x, x}, {y, y}, {r, r}, kArrowsX, kArrowsY, kArrowsR};
         std::copy(std::begin(controls), std::end(controls), l.controls);
         return l;
     }
     inline Look standard(int layout)
     {
         if (layout == PunchStick)
-            return standard(kPunchStick, false, true, true, 0.222f, 0.725f, 0.185f);
+            return standard(kPunchStick, false, 2, true, 0.222f, 0.725f, 0.185f);
         if (layout == AllButtons)
-            return standard(kAllButtons, true, true, false, 0.21f, 0.79f, 0.165f);
-        return standard(kPunches, false, false, true, 0.222f, 0.725f, 0.185f);
+            return standard(kAllButtons, true, 2, false, 0.21f, 0.79f, 0.165f);
+        if (layout == Menu)
+        {
+            Look l = standard(kMenu, true, 0, false, 0.21f, 0.79f, 0.165f);
+            l.arrowsX = 0.145f;
+            l.arrowsY = 0.700f;
+            l.arrowsR = 0.135f;
+            return l;
+        }
+        return standard(kPunches, false, 1, true, 0.222f, 0.725f, 0.185f);
     }
 
     // The panel in the middle of the screen while the player arranges the buttons; lengths in screen heights from the middle of the screen.
@@ -190,6 +218,7 @@ namespace fnr3touch
         Layout layout = Punches;
         bool hidden = false;
         bool scene = false; // a ring scene: getting up and healing need the right stick, so the punch buttons make room for it
+        bool menu = false;  // the game's menus: their own buttons, so its text can be read
         uint16_t pressed = 0u;
         uint32_t down = 0u; // controls with a finger on them, a bit each
         Stick stick[2];
@@ -206,7 +235,7 @@ namespace fnr3touch
         Touch() { resetAll(); }
         void resetAll()
         {
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < kLayouts; ++i)
                 looks[i] = standard(i);
             opacity = 1.0f;
             sizeAll = 1.0f;
@@ -223,7 +252,7 @@ namespace fnr3touch
                 return l.stickR[what - LeftStick] / d.stickR[0];
             if (what == Arrows)
                 return l.arrowsR / d.arrowsR;
-            return sizeAll;
+            return shown() == Menu ? l.arrowsR / d.arrowsR : sizeAll;
         }
 
         // What the player changed, a line each. The number in front changes with the tables, so old places never land on the wrong button.
@@ -233,7 +262,7 @@ namespace fnr3touch
             char line[96];
             std::snprintf(line, sizeof(line), "touch %d %.3f %.3f\n", kVersion, opacity, sizeAll);
             std::string out = line;
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < kLayouts; ++i)
             {
                 const Look &l = looks[i], d = standard(i);
                 const auto put = [&](int what, float x, float y, float scale, float x0, float y0)
@@ -263,7 +292,7 @@ namespace fnr3touch
             int i = 0, what = 0, n = 0;
             float x = 0.0f, y = 0.0f, scale = 1.0f;
             for (text += used; std::sscanf(text, "%d %d %f %f %f%n", &i, &what, &x, &y, &scale, &n) == 5; text += n)
-                if (i >= 0 && i < 3 && x > -0.2f && x < 3.0f && y > -0.2f && y < 1.2f)
+                if (i >= 0 && i < kLayouts && x > -0.2f && x < 3.0f && y > -0.2f && y < 1.2f)
                 {
                     place(looks[i], what, x, y);
                     resize(i, what, scale);
@@ -278,7 +307,8 @@ namespace fnr3touch
             m_drag = kNoDrag;
         }
 
-        Layout shown() const { return layout == Punches && scene ? PunchStick : layout; }
+        // Somebody who chose all the PS2 buttons keeps them in the menus too.
+        Layout shown() const { return menu && layout != AllButtons ? Menu : layout == Punches && scene ? PunchStick : layout; }
         static float centre(const Control &c, float w, float h) { return c.right ? w - c.x * h : c.x * h; }
 
         void frame(const Finger *fingers, int count, float w, float h, int64_t ms)
@@ -327,7 +357,7 @@ namespace fnr3touch
                         old = &m_held[k];
                 // a finger that began on a stick stays there
                 int s = -1;
-                for (int k = 0; k < (l.punchStick ? 2 : 1); ++k)
+                for (int k = 0; k < l.sticks; ++k)
                     if (old && before[k].finger == f.id)
                         s = k;
                 if (s < 0 && old && old->control == kIgnored)
@@ -386,7 +416,7 @@ namespace fnr3touch
             std::memcpy(m_held, held, sizeof(held));
         }
 
-        Look looks[3];
+        Look looks[kLayouts];
 
     private:
         struct Held
@@ -434,7 +464,7 @@ namespace fnr3touch
         // Punch buttons and punch stick take turns during a fight (ring scenes), so what they share stays in the same place in both.
         void share(int layout, int what)
         {
-            if (layout == AllButtons)
+            if (layout == AllButtons || layout == Menu)
                 return;
             const int other = layout == Punches ? PunchStick : Punches;
             const Look &l = looks[layout];
@@ -445,11 +475,12 @@ namespace fnr3touch
                 o.stickY[0] = l.stickY[0];
                 o.stickR[0] = l.stickR[0];
             }
-            if (what < 0 || what >= l.count || l.controls[what].icon == Star)
+            const auto own = [](Icon i) { return i == Star || i == Heads; }; // these two have another place in each
+            if (what < 0 || what >= l.count || own(l.controls[what].icon))
                 return;
             const Control &c = l.controls[what];
             for (int k = 0; k < o.count; ++k)
-                if (o.controls[k].icon == c.icon && o.controls[k].icon != Star)
+                if (o.controls[k].icon == c.icon)
                 {
                     o.controls[k].x = c.x;
                     o.controls[k].y = c.y;
@@ -496,11 +527,12 @@ namespace fnr3touch
                     }
                     if (in(kResetKey, *f, w, h))
                     {
-                        const Layout both[2] = {static_cast<Layout>(layout), layout == Punches ? PunchStick : layout == PunchStick ? Punches : AllButtons};
+                        const Layout both[2] = {static_cast<Layout>(layout), layout == Punches ? PunchStick : layout == PunchStick ? Punches : static_cast<Layout>(layout)};
                         for (const Layout one : both)
                             looks[one] = standard(one);
                         opacity = 1.0f;
-                        sizeAll = 1.0f;
+                        if (layout != Menu)
+                            sizeAll = 1.0f;
                         selected = Nothing;
                         changed = true;
                     }
@@ -508,7 +540,7 @@ namespace fnr3touch
                 else
                 {
                     int what = at(l, *f, w, h);
-                    for (int s = 0; what < 0 && s < (l.punchStick ? 2 : 1); ++s)
+                    for (int s = 0; what < 0 && s < l.sticks; ++s)
                         if (std::hypot(f->x - (s ? w - l.stickX[s] * h : l.stickX[s] * h), f->y - l.stickY[s] * h) < l.stickR[s] * h)
                             what = LeftStick + s;
                     if (what < 0 && l.arrows && std::hypot(f->x - l.arrowsX * h, f->y - l.arrowsY * h) < l.arrowsR * h)
@@ -542,9 +574,10 @@ namespace fnr3touch
                     share(layout, selected);
                     return;
                 }
-                sizeAll = scale;
-                for (int one = 0; one < 3; ++one)
-                    if ((one == AllButtons) == (layout == AllButtons))
+                if (layout != Menu)
+                    sizeAll = scale;
+                for (int one = 0; one < kLayouts; ++one)
+                    if (one == layout || (one <= PunchStick && layout <= PunchStick))
                     {
                         for (int k = 0; k < looks[one].count; ++k)
                         {
@@ -594,7 +627,7 @@ namespace fnr3touch
         // Which stick a new finger takes hold of: near it, or with floating sticks anywhere low on its side.
         static int stickAt(const Look &l, const Finger &f, float w, float h)
         {
-            for (int s = 0; s < (l.punchStick ? 2 : 1); ++s)
+            for (int s = 0; s < l.sticks; ++s)
             {
                 const float cx = s ? w - l.stickX[s] * h : l.stickX[s] * h;
                 if (std::hypot(f.x - cx, f.y - l.stickY[s] * h) < l.stickR[s] * h * 1.12f)
@@ -609,7 +642,8 @@ namespace fnr3touch
         {
             const float dx = (f.x - l.arrowsX * h) / (l.arrowsR * h), dy = (f.y - l.arrowsY * h) / (l.arrowsR * h);
             uint16_t p = 0u;
-            if (dx * dx + dy * dy < 1.2f && dx * dx + dy * dy > 0.03f)
+            // without a stick below them the arrows also take a finger that lands beside them
+            if (dx * dx + dy * dy < (l.sticks ? 1.2f : 4.0f) && dx * dx + dy * dy > 0.03f)
             {
                 if (std::fabs(dx) > std::fabs(dy) * 0.45f)
                     p |= dx < 0.0f ? LEFT : RIGHT;

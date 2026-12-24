@@ -46,6 +46,10 @@
 #include <sstream>
 
 #include <deque> // FNR3-VIF1
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#include <link.h>
+#endif
 #include <mutex> // FNR3-VIF1
 #include <vector> // FNR3-VIF1
 #include <atomic> // FNR3-STALL
@@ -238,7 +242,8 @@ namespace
         bool wrapped = false;
     };
 
-    thread_local DispatchHistory g_dispatchHistory;
+    // Only for crash reports, written by the game's thread. Not thread_local: on Android that costs a function call per access.
+    DispatchHistory g_dispatchHistory;
 
     bool computeFileCrc32(const std::string &path, uint32_t &crcOut)
     {
@@ -510,7 +515,7 @@ static std::atomic<bool> g_fnr3Rate30{false};
 extern std::atomic<unsigned long long> g_fnr3FilmTick; // MPEG.cpp
 extern std::atomic<int> g_fnr3FilmKind;                // MPEG.cpp
 extern std::atomic<bool> g_fnr3FilmShown;              // gs_frontend.cpp
-static bool fnr3FilmOn(uint64_t) { return g_fnr3FilmShown.load(std::memory_order_relaxed); }
+bool fnr3FilmOn(uint64_t) { return g_fnr3FilmShown.load(std::memory_order_relaxed); }
 static void fnr3SetGameRate(uint8_t *ram, uint32_t rate)
 {
     struct Rate
@@ -540,6 +545,11 @@ static void fnr3SetGameRate(uint8_t *ram, uint32_t rate)
 }
 
 std::atomic<bool> g_fnr3Scene{false}; // FNR3-TOUCH: a ring scene is on (count, corner, entrance); for the touch controls
+// FNR3-MENU: true in the game's menus. The game keeps note of what it has built in the word at 0x66390C; bit 1 is its world with the
+// boxers (set at 0x291EA4, cleared at 0x292450), there from the end of the loading screen until the player is back in the menus.
+// During a fight its menu system only lives while a menu is open (pause, fight totals): 0x665248 is the memory that system works in,
+// made at 0x2F726C and given back at 0x2F72AC. A ring scene keeps its own buttons: healing and getting up need the right stick.
+std::atomic<bool> g_fnr3Menu{true};
 static bool g_fnr3SceneRate = false; // the game's thread only: true while a ring scene has the game's own rate
 static void fnr3SetSceneRate(uint8_t *ram, bool own)
 {
@@ -601,7 +611,209 @@ uint32_t fnr3EngineRate(uint8_t *ram, uint32_t rate, uint32_t from)
 
 float fnr3PictureScale(); // fnr3_gl_backend.cpp
 
+// FNR3-SMOOTH: soft edges for the finished picture (the FXAA way: where the brightness jumps, look along the edge for its ends and mix
+// the two sides by how far away they are). Made once for each new picture of the game, in its own size, before it is stretched to
+// the screen; the buttons and the counter are not touched. PS2X_SMOOTH=0 or F3 on the PC: off.
+#if !defined(PLATFORM_VITA)
+static void fnr3Smooth(Texture2D &picture, uint32_t width, uint32_t height, uint64_t serial)
+{
+    static bool s_on = []() { const char *e = std::getenv("PS2X_SMOOTH"); return e && e[0] == '1'; }();
+#if !defined(__ANDROID__)
+    if (IsKeyPressed(KEY_F3))
+        s_on = !s_on;
+#endif
+    static bool s_failed = false;
+    if (!s_on || s_failed || width == 0u || height == 0u)
+        return;
+    static Shader s_shader{};
+    static int s_dotAt = -1, s_endAt = -1;
+    static RenderTexture2D s_made{};
+    static uint64_t s_serial = 0;
+    if (s_shader.id == 0u)
+    {
+        const std::string head =
 #if defined(__ANDROID__)
+            "#version 100\nprecision highp float;\nvarying vec2 fragTexCoord;\n#define OUT gl_FragColor\n#define TEX texture2D\n";
+#else
+            "#version 330\nin vec2 fragTexCoord;\nout vec4 OUT;\n#define TEX texture\n";
+#endif
+        const std::string body = R"(
+uniform sampler2D texture0;
+uniform vec2 dot1; // one pixel
+uniform vec2 end1; // the last pixel's middle
+float lum(vec2 p) { return sqrt(dot(TEX(texture0, min(p, end1)).rgb, vec3(0.299, 0.587, 0.114))); }
+float far(int i) { return i < 3 ? 1.0 : i == 3 ? 1.5 : i < 7 ? 2.0 : i == 7 ? 4.0 : 8.0; }
+void main()
+{
+    vec2 p = fragTexCoord;
+    float M = lum(p), N = lum(p - vec2(0.0, dot1.y)), S = lum(p + vec2(0.0, dot1.y)), W = lum(p - vec2(dot1.x, 0.0)), E = lum(p + vec2(dot1.x, 0.0));
+    float most = max(M, max(max(N, S), max(W, E))), least = min(M, min(min(N, S), min(W, E))), range = most - least;
+    if (range < max(0.0312, most * 0.125))
+    {
+        OUT = vec4(TEX(texture0, p).rgb, 1.0);
+        return;
+    }
+    float NW = lum(p - dot1), SE = lum(p + dot1), NE = lum(p + vec2(dot1.x, -dot1.y)), SW = lum(p + vec2(-dot1.x, dot1.y));
+    float alongX = abs(NW + SW - 2.0 * W) + 2.0 * abs(N + S - 2.0 * M) + abs(NE + SE - 2.0 * E);
+    float alongY = abs(NW + NE - 2.0 * N) + 2.0 * abs(W + E - 2.0 * M) + abs(SW + SE - 2.0 * S);
+    bool flat1 = alongX >= alongY;
+    float one = flat1 ? N : W, two = flat1 ? S : E;
+    float jump1 = abs(one - M), jump2 = abs(two - M);
+    float side = jump1 >= jump2 ? -1.0 : 1.0;
+    float middle = 0.5 * (M + (jump1 >= jump2 ? one : two)), enough = 0.25 * max(jump1, jump2);
+    vec2 across = flat1 ? vec2(0.0, dot1.y) : vec2(dot1.x, 0.0), along = flat1 ? vec2(dot1.x, 0.0) : vec2(0.0, dot1.y);
+    vec2 q = p + across * side * 0.5;
+    float d1 = 0.0, d2 = 0.0, e1 = 0.0, e2 = 0.0;
+    bool k1 = false, k2 = false;
+    for (int i = 0; i < 9; ++i)
+    {
+        if (!k1) { d1 += far(i); e1 = lum(q - along * d1) - middle; k1 = abs(e1) >= enough; }
+        if (!k2) { d2 += far(i); e2 = lum(q + along * d2) - middle; k2 = abs(e2) >= enough; }
+        if (k1 && k2) break;
+    }
+    bool first = d1 < d2;
+    float offset = ((first ? e1 : e2) < 0.0) != (M < middle) ? 0.5 - min(d1, d2) / (d1 + d2) : 0.0;
+    float around = (2.0 * (N + S + W + E) + NW + NE + SW + SE) / 12.0;
+    float single = smoothstep(0.0, 1.0, clamp(abs(around - M) / range, 0.0, 1.0));
+    offset = max(offset, single * single * 0.6);
+    OUT = vec4(TEX(texture0, min(p + across * side * offset, end1)).rgb, 1.0);
+}
+)";
+        s_shader = LoadShaderFromMemory(nullptr, (head + body).c_str());
+        s_dotAt = GetShaderLocation(s_shader, "dot1");
+        s_endAt = GetShaderLocation(s_shader, "end1");
+        if (s_dotAt < 0 || s_endAt < 0)
+        {
+            s_failed = true;
+            std::fprintf(stderr, "[fnr3:smooth] the program for soft edges does not work here\n");
+            return;
+        }
+        std::fprintf(stderr, "[fnr3:smooth] soft edges on\n");
+    }
+    if (s_made.id == 0u || s_made.texture.width != static_cast<int>(width) || s_made.texture.height != static_cast<int>(height))
+    {
+        if (s_made.id != 0u)
+            UnloadRenderTexture(s_made);
+        s_made = LoadRenderTexture(static_cast<int>(width), static_cast<int>(height));
+        if (s_made.id == 0u)
+        {
+            s_failed = true;
+            return;
+        }
+        SetTextureFilter(s_made.texture, TEXTURE_FILTER_BILINEAR);
+        SetTextureWrap(s_made.texture, TEXTURE_WRAP_CLAMP);
+        s_serial = 0;
+    }
+    if (serial != s_serial || serial == 0u)
+    {
+        s_serial = serial;
+        const float w = static_cast<float>(width), h = static_cast<float>(height);
+        const float one[2] = {1.0f / static_cast<float>(picture.width), 1.0f / static_cast<float>(picture.height)};
+        const float end[2] = {(w - 0.5f) * one[0], (h - 0.5f) * one[1]};
+        BeginTextureMode(s_made);
+        BeginShaderMode(s_shader);
+        SetShaderValue(s_shader, s_dotAt, one, SHADER_UNIFORM_VEC2);
+        SetShaderValue(s_shader, s_endAt, end, SHADER_UNIFORM_VEC2);
+        rlDisableColorBlend();
+        DrawTexturePro(picture, Rectangle{0.0f, 0.0f, w, -h}, Rectangle{0.0f, 0.0f, w, h}, Vector2{0.0f, 0.0f}, 0.0f, WHITE); // upside down: such a texture is stored that way
+        rlDrawRenderBatchActive();
+        rlEnableColorBlend();
+        EndShaderMode();
+        EndTextureMode();
+    }
+    picture = s_made.texture;
+}
+#endif
+
+// FNR3-PACE: when each new picture of the game reached the window (main loop only). The average hides uneven pictures, so the log also
+// counts how many refreshes of the screen each picture stayed: always 2 is a perfect 30 per second.
+void fnr3RumbleFrame(); // FNR3-RUMBLE: ps2_pad.cpp
+static std::atomic<int> g_fnr3ShownFps{0};
+int fnr3ShownFps() { return g_fnr3ShownFps.load(std::memory_order_relaxed); }
+static void fnr3PictureShown(uint64_t serial)
+{
+    using Clock = std::chrono::steady_clock;
+    static std::array<Clock::time_point, 128> s_times{};
+    static size_t s_count = 0;
+    static uint64_t s_serial = 0;
+    static uint32_t s_stayed = 0, s_histogram[7] = {};
+    static float s_worst = 0.0f;
+    static Clock::time_point s_report = Clock::now(), s_number = s_report;
+    static const bool s_log = std::getenv("PS2X_PERF_LOG") != nullptr;
+    const Clock::time_point now = Clock::now();
+    ++s_stayed;
+    if (serial != s_serial)
+    {
+        if (s_serial != 0u)
+        {
+            ++s_histogram[std::min<uint32_t>(s_stayed, 6u)];
+            if (s_count != 0u)
+                s_worst = std::max(s_worst, std::chrono::duration<float, std::milli>(now - s_times[(s_count - 1u) % s_times.size()]).count());
+        }
+        s_serial = serial;
+        s_stayed = 0;
+        s_times[s_count++ % s_times.size()] = now;
+    }
+    if (now - s_number >= std::chrono::milliseconds(500)) // twice a second: the pictures of the last second
+    {
+        s_number = now;
+        int pictures = 0;
+        for (size_t i = 0; i < std::min(s_count, s_times.size()); ++i)
+            pictures += now - s_times[i] < std::chrono::milliseconds(1000) ? 1 : 0;
+        g_fnr3ShownFps.store(pictures, std::memory_order_relaxed);
+    }
+    if (s_log && now - s_report >= std::chrono::seconds(5))
+    {
+        s_report = now;
+        std::fprintf(stderr, "[perf:pace] refreshes per picture 1:%u 2:%u 3:%u 4:%u 5:%u more:%u | longest %.0f ms\n", s_histogram[1], s_histogram[2],
+                     s_histogram[3], s_histogram[4], s_histogram[5], s_histogram[6], s_worst);
+        std::fill(std::begin(s_histogram), std::end(s_histogram), 0u);
+        s_worst = 0.0f;
+    }
+}
+
+#if defined(__ANDROID__)
+// FNR3-UNWINDFAST: the scheduler leaves a waiting guest thread with a C++ exception, hundreds of times a second, and for every frame
+// the unwinder asked the system to go through all loaded libraries. They are all in this library, so it is offered first.
+// (This library is linked with -Bsymbolic: the unwinder inside it finds this function, nobody else does.)
+extern "C" int dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data)
+{
+    using Real = int (*)(int (*)(struct dl_phdr_info *, size_t, void *), void *);
+    static const Real s_real = reinterpret_cast<Real>(dlsym(RTLD_NEXT, "dl_iterate_phdr"));
+    struct Own
+    {
+        dl_phdr_info info{};
+        size_t size = 0;
+    };
+    static const Own s_own = []()
+    {
+        Own own;
+        if (s_real)
+            s_real([](dl_phdr_info *info, size_t size, void *to) -> int
+                   {
+                       const uintptr_t here = reinterpret_cast<uintptr_t>(&fnr3ShownFps);
+                       for (int i = 0; i < info->dlpi_phnum; ++i)
+                       {
+                           const auto &p = info->dlpi_phdr[i];
+                           if (p.p_type == PT_LOAD && here >= info->dlpi_addr + p.p_vaddr && here < info->dlpi_addr + p.p_vaddr + p.p_memsz)
+                           {
+                               *static_cast<Own *>(to) = Own{*info, size};
+                               return 1;
+                           }
+                       }
+                       return 0; },
+                   &own);
+        return own;
+    }();
+    if (s_own.size != 0)
+    {
+        dl_phdr_info info = s_own.info;
+        if (const int result = callback(&info, s_own.size, data))
+            return result;
+    }
+    return s_real ? s_real(callback, data) : 0;
+}
+
 // FNR3-TITLE: the app's start screen shows the game's own title picture. The app does not contain it: the first time the
 // title is on the screen (after the opening film, nothing pressed yet) it is kept in the app's own folder on this phone
 // (PS2X_TITLE_FILE: width, height, then RGBA from the top), and the start screen reads it from there.
@@ -1363,7 +1575,9 @@ bool PS2Runtime::initialize(const char *title)
         InitWindow(0, 0, title); // FNR3-ANDROID: the whole screen
 #else
         // FNR3-WINDOW: about four fifths of the screen, 16:9. F11 (or Alt+Enter) switches to the whole screen and back.
-        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+        // FNR3-EVEN: the window goes with the screen's own clock. (Before it had a timer of its own, a third clock.) PS2X_VSYNC=0: as before.
+        const char *vsync = std::getenv("PS2X_VSYNC");
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | (vsync && vsync[0] == '0' ? 0u : static_cast<unsigned>(FLAG_VSYNC_HINT)));
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         SetExitKey(KEY_NULL); // Esc is a button of the game (Circle); it used to close the game as well
         {
@@ -1382,7 +1596,20 @@ bool PS2Runtime::initialize(const char *title)
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
+        // FNR3-EVEN: only a brake for a window that nobody waits for (minimised). Exactly 60 made it wait beside the screen's clock as well,
+        // and then it missed a refresh now and then.
+#if defined(PLATFORM_VITA)
         SetTargetFPS(60);
+#elif defined(__ANDROID__)
+        SetTargetFPS(66);
+#else
+        {
+            const char *noVsync = std::getenv("PS2X_VSYNC");
+            const int hz = std::max(60, GetMonitorRefreshRate(GetCurrentMonitor()));
+            SetTargetFPS(noVsync && noVsync[0] == '0' ? 60 : hz + hz / 10);
+            std::fprintf(stderr, "[fnr3:even] the screen refreshes %d times a second\n", hz);
+        }
+#endif
         if (m_debugUiInitCallback)
         {
             m_debugUiInitCallback(*this, m_debugUiUserData);
@@ -2549,8 +2776,13 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
     raiseCop0Exception(ctx, EXCEPTION_BREAKPOINT);
 }
 
+extern std::atomic<bool> g_fnr3DmacCausesWaiting, g_fnr3Vif1CodesWaiting; // FNR3-QUIET: ps2_memory.cpp, ps2_vif1_interpreter.cpp
 void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
 {
+    // FNR3-QUIET: called for every access to a hardware register, and there is almost never something to do.
+    if (!g_fnr3DmacCausesWaiting.load(std::memory_order_acquire) && !g_fnr3Vif1CodesWaiting.load(std::memory_order_acquire) &&
+        !g_fnr3Vif1ResumeRequested.load(std::memory_order_acquire))
+        return;
     if (fnr3gfx::onGame()) // FNR3-GFX
     {
         if (g_fnr3Vif1ResumeRequested.exchange(false))
@@ -3793,8 +4025,16 @@ void PS2Runtime::run()
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
 #if !defined(PLATFORM_VITA)
         Texture2D shownTex = frameTex;
-        const Fnr3GlBackend::SharedPicture shared = fnr3Shared ? fnr3Shared->AcquireShared() : Fnr3GlBackend::SharedPicture{};
+        // FNR3-EVEN: the time between two refreshes, smoothed
+        static const auto s_loopStart = std::chrono::steady_clock::now();
+        static double s_loopLast = 0.0, s_refresh = 1000.0 / 60.0;
+        const double loopNow = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_loopStart).count();
+        if (const double took = loopNow - s_loopLast; took > 2.0 && took < s_refresh * 1.5 + 4.0)
+            s_refresh += (took - s_refresh) * 0.05;
+        s_loopLast = loopNow;
+        const Fnr3GlBackend::SharedPicture shared = fnr3Shared ? fnr3Shared->AcquireShared(loopNow, s_refresh) : Fnr3GlBackend::SharedPicture{};
         UploadFrame(frameTex, this, presentWidth, presentHeight, shared.tex != 0u);
+        fnr3PictureShown(shared.tex != 0u ? shared.serial : (1ull << 62) + g_fnr3PicturesDrawn.load(std::memory_order_relaxed));
         if (shared.tex) // FNR3-SHARE: the window's GPU work waits for the picture, this thread does not
         {
 #if defined(__ANDROID__)
@@ -3808,6 +4048,7 @@ void PS2Runtime::run()
             shownTex = Texture2D{shared.tex, static_cast<int>(640.0f * scale + 0.5f), static_cast<int>(512.0f * scale + 0.5f), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
             presentWidth = shared.w;
             presentHeight = shared.h;
+            fnr3Smooth(shownTex, presentWidth, presentHeight, shared.serial);
         }
 #else
         Texture2D &shownTex = frameTex;
@@ -3881,6 +4122,26 @@ void PS2Runtime::run()
 #else
         drawPicture(shownTex);
 #endif
+#if !defined(__ANDROID__) && !defined(PLATFORM_VITA)
+        // FNR3-PACE: the counter of the phone, in the corner of the window. F2 hides it. (White fine, yellow and red: fewer than chosen.)
+        {
+            static bool s_fps = true;
+            if (IsKeyPressed(KEY_F2))
+                s_fps = !s_fps;
+            if (s_fps)
+            {
+                static const int s_wanted = []() { const char *e = std::getenv("PS2X_GAME_FPS"); return e && std::atoi(e) == 30 ? 30 : 60; }();
+                const int fps = fnr3ShownFps();
+                const bool judge = !g_fnr3Scene.load(std::memory_order_relaxed) && !fnr3FilmOn(m_eeScheduler->currentVSyncTick());
+                const Color ink = judge && fps * 10 < s_wanted * 7 ? Color{255, 90, 80, 230} : judge && fps * 100 < s_wanted * 92 ? Color{255, 205, 70, 230} : Color{255, 255, 255, 190};
+                char text[24];
+                std::snprintf(text, sizeof(text), "%d FPS", fps);
+                const int size = std::max(16, static_cast<int>(screenHeight * 0.026f)), x = static_cast<int>(screenWidth * 0.012f), y = static_cast<int>(screenHeight * 0.015f);
+                DrawText(text, x + 1, y + 1, size, Color{0, 0, 0, 170});
+                DrawText(text, x, y, size, ink);
+            }
+        }
+#endif
 #if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
         // FNR3-SHARE: the picture is only on the graphics chip, so a "shot" is what the window shows.
         static const char *const s_shots = std::getenv("PS2X_FRAME_DUMP_DIR");
@@ -3941,8 +4202,27 @@ void PS2Runtime::run()
         }
 #if defined(__ANDROID__)
         fnr3TitlePicture(m_eeScheduler->currentVSyncTick(), dstRect);
+        if (const uint8_t *ram = m_memory.getRDRAM())
+        {
+            uint32_t built = 0, menus = 0;
+            std::memcpy(&built, ram + 0x66390Cu, 4);
+            std::memcpy(&menus, ram + 0x665248u, 4);
+            g_fnr3Menu.store((built & 2u) == 0u || menus != 0u, std::memory_order_relaxed);
+        }
         fnr3android::touchFrame(m_eeScheduler->currentVSyncTick()); // FNR3-ANDROID
 #endif
+        // FNR3-PAGES: which of the game's own marks are set, when they change (to know its pages apart)
+        if (static const bool s_pages = std::getenv("PS2X_PAGE_LOG") != nullptr; s_pages && m_memory.getRDRAM())
+        {
+            static uint32_t s_last = ~0u;
+            uint32_t built = 0, menus = 0;
+            std::memcpy(&built, m_memory.getRDRAM() + 0x66390Cu, 4);
+            std::memcpy(&menus, m_memory.getRDRAM() + 0x665248u, 4);
+            const uint32_t marks = (built & 15u) | (menus != 0u ? 16u : 0u) | (g_fnr3Scene.load() ? 32u : 0u);
+            if (marks != std::exchange(s_last, marks))
+                std::fprintf(stderr, "[fnr3:pages] vblank %llu built %x menus %x scene %d\n", static_cast<unsigned long long>(m_eeScheduler->currentVSyncTick()), built, menus, g_fnr3Scene.load() ? 1 : 0);
+        }
+        fnr3RumbleFrame();
         EndDrawing();
 
         if (IsKeyPressed(KEY_F10) && !g_fnr3Rate30.load()) // FNR3-FPS: 30 / 60 pictures per second

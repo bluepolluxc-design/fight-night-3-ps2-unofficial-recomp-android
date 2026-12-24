@@ -13,6 +13,7 @@
 // FNR3-REMOTE: lets Claude press buttons from a text file while the game runs (PS2X_FNR3_REMOTE_DIR).
 extern std::atomic<bool> g_fnr3TraceHotkeyRequest; // gs_frontend.cpp
 extern std::atomic<bool> g_fnr3ShotRequest;        // ps2_runtime.cpp
+void fnr3SetMotors(int port, uint8_t small, uint8_t large); // FNR3-RUMBLE: ps2_pad.cpp
 namespace
 {
     struct Fnr3RemoteCmd
@@ -984,10 +985,13 @@ namespace ps2_stubs
         setReturnS32(ctx, 1);
     }
 
+    // FNR3-RUMBLE: the game lays out the motors the usual way (scePadSetActAlign with 0, 1): byte 0 is the small motor, on or off,
+    // byte 1 the strength of the large one.
     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
         (void)runtime;
+        if (const uint8_t *data = getMemPtr(rdram, getRegU32(ctx, 6)))
+            fnr3SetMotors(static_cast<int>(getRegU32(ctx, 4)), data[0], data[1]);
         setReturnS32(ctx, 1);
     }
 

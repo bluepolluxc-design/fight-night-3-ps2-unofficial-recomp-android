@@ -651,7 +651,11 @@ namespace ps2x::iop::detail
                         nextWake = timrman.nextEventCycle(nextWake);
                         // AutoDMA completions fall on SPU2 block boundaries; sleeping past them starves streams.
                         nextWake = std::min(nextWake, spu2Cycle + static_cast<uint64_t>(memory.spu2FramesUntilBlock()) * IopSpu2::kCyclesPerSample);
-                        idleUntil = std::min(nextWake, spu2Cycle + IopSpu2::kCyclesPerSample);
+                        // FNR3-SPUBATCH: with every thread of the IOP waiting, the sound is made a few samples at a time (a third of a
+                        // millisecond) instead of one by one. Anything that wakes a thread is in nextWake; whoever comes from
+                        // outside (Touch) and every thread that runs brings the sound up to date first. PS2X_SPU_BATCH=1: as before.
+                        static const uint64_t s_batch = []() -> uint64_t { const char *e = std::getenv("PS2X_SPU_BATCH"); const int v = e ? std::atoi(e) : 0; return v >= 1 && v <= 64 ? static_cast<uint64_t>(v) : 16u; }();
+                        idleUntil = std::min(nextWake, spu2Cycle + s_batch * IopSpu2::kCyclesPerSample);
                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
                         continue;
                     }

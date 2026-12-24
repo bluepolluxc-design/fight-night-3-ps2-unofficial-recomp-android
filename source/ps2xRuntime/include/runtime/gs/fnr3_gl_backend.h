@@ -89,11 +89,15 @@ public:
         fnr3gl::GLuint tex = 0; // 0: none, the picture (if any) comes as pixels
         uint32_t w = 0, h = 0;  // the shown part of the 640x512 texture
         fnr3gl::GLsync ready = nullptr;
+        uint64_t serial = 0; // FNR3-PACE: counts the pictures
+        uint64_t tick = 0;   // FNR3-EVEN: the game's vblank it belongs to
     };
     bool sharePictures = false;
     bool keepVerticesMapped = false; // FNR3-STORAGE: the vertex buffers stay writable all the time (no driver calls)
     bool mapVertices = false; // write vertices into the buffer itself (phone drivers copy or wait for BufferSubData)
-    SharedPicture AcquireShared(); // window thread: the newest picture; it stays untouched until the next call
+    // Window thread, once per refresh of the screen: the picture to show now; it stays untouched until the next call.
+    // FNR3-EVEN: now and refresh in milliseconds; pictures wait in a short line and each stays as long as the game meant it to.
+    SharedPicture AcquireShared(double now, double refresh);
 
 private:
     using Pages = std::bitset<512>;
@@ -101,6 +105,7 @@ private:
     {
         uint32_t zbp = 0, fbw = 0, psm = 0;
         fnr3gl::GLuint tex = 0;
+        fnr3gl::GLuint samples = 0; // FNR3-MSAA: the same depth with several samples
     };
     struct Target
     {
@@ -110,6 +115,10 @@ private:
         Pages owned; // pages whose newest contents are only in tex
         Pages valid; // pages where tex holds the newest contents
         std::unordered_map<fnr3gl::GLuint, fnr3gl::GLuint> fbos; // by depth texture
+        // FNR3-MSAA: the picture with several samples in every dot, where the game draws its 3D scene
+        fnr3gl::GLuint samples = 0;
+        bool samplesOld = true, samplesNew = false; // tex has newer contents than the samples; the samples have newer ones than tex
+        std::unordered_map<fnr3gl::GLuint, fnr3gl::GLuint> sampleFbos; // by depth buffer
     };
     struct Program
     {
@@ -151,19 +160,24 @@ private:
     void EndFrame();
     Target *FindPicture(uint32_t fbp, uint32_t fbw);
     void TakePicture(int index, PresentationFrame &out);
-    void SharePicture(Target &t, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    void SharePicture(Target &t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t tick);
     Program &GetProgram(uint32_t key);
     Target &GetTarget(const GSFrameReg &frame);
     Depth &GetDepth(const GSZbufReg &zbuf, uint32_t fbw);
     void BindTarget(Target &target, Depth *depth);
+    void BindForDrawing(Target &t, Depth *depth); // FNR3-MSAA
+    void Settle(Target &t);                       // FNR3-MSAA: brings tex up to date
     Bound BindTexture(const GSDrawState &s, const Target &drawTarget);
     fnr3gl::GLuint DecodeTexture(const GSDrawState &s, uint32_t &w, uint32_t &h);
     void SetSampler(const GSDrawState &s, bool manual);
     void CpuWillRead(const Pages &pages);
-    void CpuWrote(const Pages &pages, const Pages &whole = {});
+    void TakeBack(const Pages &pages);
+    void Fill(const Pages &pages); // FNR3-WAITING
+    void CpuWrote(const Pages &pages, const Pages &whole = {}, bool fill = true);
     static Pages WholePages(uint32_t base, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
     void ReadBack(Target &target);
     void LoadFromVram(Target &target, const Pages &pages);
+    uint64_t PageHash(uint32_t page); // FNR3-PAGEHASH
     void NoteSlowSprite(const GSPrimitiveBatch &batch);
     bool FastSprite(const GSPrimitiveBatch &batch);
     static const Pages &Span(uint32_t base, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
@@ -222,10 +236,12 @@ private:
     };
     PendingPicture m_pictures[2];
     int m_nextPicture = 0;
-    static constexpr int kShared = 4;
+    static constexpr int kShared = 6; // shown, shown before, up to 3 waiting, being drawn
     SharedPicture m_shared[kShared];
     fnr3gl::GLuint m_sharedFbo[kShared]{};
-    int m_sharedLatest = -1, m_sharedHeld = -1, m_sharedNext = 0;
+    int m_sharedHeld = -1, m_sharedBefore = -1, m_sharedNext = 0;
+    std::deque<int> m_sharedWaiting; // FNR3-EVEN: not shown yet, the oldest first
+    double m_sharedShownAt = 0.0;
     bool m_sharedValid = false;
     std::mutex m_sharedMutex;
     const Target *m_shownTarget = nullptr;
@@ -254,7 +270,7 @@ public:
     ~Fnr3GlThread() override;
     bool Ready() const { return m_ready; }
     void SetSharing(bool share) { m_core->sharePictures = share; } // before the first picture
-    Fnr3GlBackend::SharedPicture AcquireShared() { return m_core->AcquireShared(); }
+    Fnr3GlBackend::SharedPicture AcquireShared(double now, double refresh) { return m_core->AcquireShared(now, refresh); }
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override;
     void Reset() override;

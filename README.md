@@ -16,26 +16,29 @@ A free fan project that runs **Fight Night Round 3 (PS2, USA)** as a native Andr
 
 1. Download the `.apk` from **Releases** and open it. Android asks you to allow installs from your browser or file app.
 2. Open the app and tap **Choose game file**. Pick your `.iso`. The app only reads it.
-3. Choose **30 FPS** and **720**, then tap **PLAY**. The first screen can take up to a minute.
+3. Choose **30 FPS** and **Graphics: Medium**, then tap **PLAY**. The first screen can take up to a minute.
 
 ## Features
 
-- 30 or 60 FPS, and 480, 720, 900 or 1080 resolution
+- 30 or 60 FPS, and 480, 720, 900 or 1080 resolution (Graphics: Low, Medium, High or Ultra)
+- Smooth edges: FXAA and MSAA (2x or 4x), each with its own switch
+- FPS counter that you can hide
 - Full screen, 16:9 or 4:3
 - Touch controls you can move, resize and fade, a punch stick, or the original PS2 buttons
-- USB and Bluetooth controllers (the touch buttons hide by themselves)
+- USB and Bluetooth controllers (the touch buttons hide by themselves), with vibration if the controller has it
 
 ## Tested on
 
 | Phone | Setting | Fight speed |
 |---|---|---|
-| Redmi Note 9 Pro (6 GB, Android 12) | 720, 30 FPS | about 30 FPS |
+| Redmi Note 9 Pro (6 GB, Android 12) | 720, 30 FPS (version 0.9.16) | about 30 FPS |
 
 ## Known problems
 
 - The game slows down for a moment while you choose boxers and while a fight loads. There can be a short gap in the sound there.
 - Now and then a small tick in the menu sound.
-- Not tested yet: a real Bluetooth or USB controller, a full career, sparring, most ESPN Classic fights. Play Online does not work.
+- 60 FPS is too much for a mid-range phone: on the Redmi Note 9 Pro the game runs in slow motion.
+- Not tested yet: MSAA on a phone, vibration, a real Bluetooth or USB controller, a full career, sparring, most ESPN Classic fights. Play Online does not work.
 
 ## Report a problem
 
