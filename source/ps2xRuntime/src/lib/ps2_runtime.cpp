@@ -66,6 +66,9 @@ static std::atomic<uint64_t> g_profIopCmdNs{0u}, g_profIopCmdCalls{0u};
 static std::atomic<uint64_t> g_profIopXferNs{0u}, g_profIopXferCalls{0u};
 static std::atomic<uint64_t> g_profIopInstr{0u}, g_profIopCycles{0u};
 extern uint64_t g_fnr3ProfEe[10]; // EeScheduler.cpp
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+void fnr3ProfStart(unsigned seconds, const char *path); // FNR3-PROF: ps2_vfs.cpp
+#endif
 // FNR3-PROF host: 0/1 vu1, 2/3 vu0, 4/5 gif, 6/7 gs backpressure, 8/9 gs wait, 10/11 vif1 (ns/calls)
 extern std::atomic<uint64_t> g_fnr3ProfHost[12]; // defined in gs_cpu_backend.cpp
 extern std::atomic<bool> g_fnr3TraceHotkeyRequest; // FNR3-TRACE, gs_frontend.cpp
@@ -998,8 +1001,11 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                 const std::time_t now = std::time(nullptr);
                                 char when[40] = {};
                                 std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", std::localtime(&now));
-                                std::fprintf(f, "--- game started %s, resolution %s, fps %s\n", when, std::getenv("PS2X_RES") ? std::getenv("PS2X_RES") : "?",
-                                             std::getenv("PS2X_GAME_FPS") ? std::getenv("PS2X_GAME_FPS") : "?");
+                                std::fprintf(f, "--- game started %s, resolution %s, fps %s, msaa %s, boost %s\n", when,
+                                             std::getenv("PS2X_RES") ? std::getenv("PS2X_RES") : "?",
+                                             std::getenv("PS2X_GAME_FPS") ? std::getenv("PS2X_GAME_FPS") : "?",
+                                             std::getenv("PS2X_MSAA") ? std::getenv("PS2X_MSAA") : "?",
+                                             std::getenv("PS2X_AWAKE") ? std::getenv("PS2X_AWAKE") : "?");
                             }
                             return f;
                         }();
@@ -4002,6 +4008,10 @@ void PS2Runtime::run()
                                 fnr3SetGameRate(m_memory.getRDRAM(), value);
                             else if (line.rfind("pcs", 0) == 0)
                                 s_pcs = 40;
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+                            else if (std::sscanf(line.c_str(), "prof %u", &value) == 1) // FNR3-PROF (PC test tool, ps2_vfs.cpp)
+                                fnr3ProfStart(value, (std::string(s_dir) + "/prof.txt").c_str());
+#endif
                             else if (line.rfind("dump", 0) == 0)
                             {
                                 if (FILE *out = std::fopen((std::string(s_dir) + "/ram.bin").c_str(), "wb"))

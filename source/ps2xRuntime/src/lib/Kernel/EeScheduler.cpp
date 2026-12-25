@@ -14,6 +14,9 @@
 #include <limits>
 #include <stdexcept>
 #include <atomic>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h> // FNR3-AWAKE: _mm_pause
+#endif
 extern std::atomic<unsigned long long> g_fnr3FilmTick; // FNR3-FILM: MPEG.cpp
 
 namespace
@@ -414,6 +417,62 @@ static uint64_t fnr3IopBatch() noexcept
         return EeScheduler::kIopBatchEeCycles;
     }();
     return batch;
+}
+
+// FNR3-CATCHUP: a tick (vblank) that comes late may be made up for by the next ones, up to this many ticks (default 3, 1 = as
+// before, PS2X_CATCHUP). Before, a picture whose work ran more than one tick late was followed by a whole tick of waiting.
+static std::chrono::microseconds fnr3CatchUp() noexcept
+{
+    static const std::chrono::microseconds allowed = []()
+    {
+        const char *e = std::getenv("PS2X_CATCHUP");
+        long n = e ? std::strtol(e, nullptr, 10) : 3;
+        if (n < 1 || n > 6)
+            n = 3;
+        std::fprintf(stderr, "[fnr3:pace] a late tick may be made up for within %ld ticks\n", n);
+        return std::chrono::microseconds(16667 * n);
+    }();
+    return allowed;
+}
+
+// FNR3-AWAKE: PS2X_AWAKE=1 keeps the game's thread busy while it waits for the next tick instead of letting it sleep. A phone
+// lowers the processor's clock for a thread that sleeps a lot, and then the next picture's work is late (seen on battery:
+// 1267-1555 of 2323 MHz and 50-65 % game speed, where the same screens ran at 100 % with the clock at the top).
+static bool fnr3Awake() noexcept
+{
+    static const bool on = []()
+    {
+        const char *e = std::getenv("PS2X_AWAKE");
+        const bool v = e != nullptr && e[0] == '1';
+        std::fprintf(stderr, "[fnr3:pace] game thread stays awake while waiting: %s\n", v ? "yes" : "no");
+        return v;
+    }();
+    return on;
+}
+
+static inline void fnr3Relax() noexcept
+{
+#if defined(__aarch64__)
+    __asm__ __volatile__("isb");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_pause();
+#endif
+}
+
+// Waits until ready() holds or the time has come; returns ready(). With FNR3-AWAKE it does not sleep.
+template <typename Cv, typename Lock, typename Ready>
+static bool fnr3WaitUntil(Cv &cv, Lock &lock, std::chrono::steady_clock::time_point deadline, Ready ready)
+{
+    if (!fnr3Awake() || deadline == std::chrono::steady_clock::time_point::max())
+        return cv.wait_until(lock, deadline, ready);
+    while (!ready() && std::chrono::steady_clock::now() < deadline)
+    {
+        lock.unlock();
+        for (int i = 0; i < 256; ++i)
+            fnr3Relax();
+        lock.lock();
+    }
+    return ready();
 }
 
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
@@ -1957,9 +2016,9 @@ void EeScheduler::processDueDeadlines()
 
             if (now < pacingDeadline)
             {
-                m_eventCv.wait_until(lock, pacingDeadline, [this]()
-                                     { return !m_events.empty() ||
-                                              m_stopRequested.load(std::memory_order_acquire); });
+                fnr3WaitUntil(m_eventCv, lock, pacingDeadline, [this]() // FNR3-AWAKE
+                              { return !m_events.empty() ||
+                                       m_stopRequested.load(std::memory_order_acquire); });
                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                 {
                     updateNextDeadline();
@@ -2012,7 +2071,7 @@ void EeScheduler::processDueDeadlines()
                 // FNR3-FILM: decoding a few film pictures in one go takes longer than that on a phone. While a film plays the
                 // lost time is made up for, otherwise the film runs slow and its sound has gaps.
                 const unsigned long long film = g_fnr3FilmTick.load(std::memory_order_relaxed);
-                const auto allowed = film != 0u && m_vsyncTick < film + 15u ? kVBlankPeriod * 6 : kVBlankPeriod * 1;
+                const auto allowed = film != 0u && m_vsyncTick < film + 15u ? kVBlankPeriod * 6 : fnr3CatchUp(); // FNR3-CATCHUP
                 const auto hostBase = (now - scheduled.hostDeadline > allowed) ? now : scheduled.hostDeadline;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
@@ -2203,9 +2262,9 @@ void EeScheduler::waitForEvent()
         }
     }
 
-    const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
-                                               { return !m_events.empty() ||
-                                                        m_stopRequested.load(std::memory_order_acquire); });
+    const bool signaled = fnr3WaitUntil(m_eventCv, lock, hostDeadline, [this]() // FNR3-AWAKE
+                                        { return !m_events.empty() ||
+                                                 m_stopRequested.load(std::memory_order_acquire); });
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;

@@ -135,6 +135,7 @@ public class GameActivity extends NativeActivity {
             Os.setenv("PS2X_SHOW_FPS", MainActivity.counter(this) ? "1" : "0", true);
             Os.setenv("PS2X_SMOOTH", MainActivity.smooth(this) ? "1" : "0", true);
             Os.setenv("PS2X_MSAA", Integer.toString(MainActivity.msaa(this)), true);
+            Os.setenv("PS2X_AWAKE", MainActivity.boost(this) ? "1" : "0", true); // FNR3-AWAKE
             Os.setenv("PS2X_WIDE", new String[] {"2", "1", "0"}[MainActivity.picture(this)], true);
             Os.setenv("PS2X_RES", new String[] {"1", "1.5", "2", "2.5"}[MainActivity.resolution(this)], true);
             // The start screen's background: the game keeps its title picture here, once.

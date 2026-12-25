@@ -23,6 +23,7 @@ A free fan project that runs **Fight Night Round 3 (PS2, USA)** as a native Andr
 - 30 or 60 FPS, and 480, 720, 900 or 1080 resolution (Graphics: Low, Medium, High or Ultra)
 - Smooth edges: FXAA and MSAA (2x or 4x), each with its own switch
 - FPS counter that you can hide
+- Boost switch: keeps the phone's processor at full speed while you play (more battery use, a little warmer)
 - Full screen, 16:9 or 4:3
 - Touch controls you can move, resize and fade, a punch stick, or the original PS2 buttons
 - USB and Bluetooth controllers (the touch buttons hide by themselves), with vibration if the controller has it
@@ -31,14 +32,15 @@ A free fan project that runs **Fight Night Round 3 (PS2, USA)** as a native Andr
 
 | Phone | Setting | Fight speed |
 |---|---|---|
-| Redmi Note 9 Pro (6 GB, Android 12) | 720, 30 FPS (version 0.9.16) | about 30 FPS |
+| Redmi Note 9 Pro (6 GB, Android 12) | 900, 30 FPS (version 0.9.23, on the charger cable) | 30 FPS |
 
 ## Known problems
 
 - The game slows down for a moment while you choose boxers and while a fight loads. There can be a short gap in the sound there.
 - Now and then a small tick in the menu sound.
 - 60 FPS is too much for a mid-range phone: on the Redmi Note 9 Pro the game runs in slow motion.
-- Not tested yet: MSAA on a phone, vibration, a real Bluetooth or USB controller, a full career, sparring, most ESPN Classic fights. Play Online does not work.
+- On battery a phone may lower its processor speed, and the game then gets slow, mostly in the menus. The Boost switch (new in 0.9.23) is meant to prevent that; it has not been confirmed on battery yet.
+- Not tested yet: vibration, a real Bluetooth or USB controller, a full career, sparring, most ESPN Classic fights. Play Online does not work.
 
 ## Report a problem
 

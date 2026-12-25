@@ -37,7 +37,7 @@ public class MainActivity extends Activity {
     private static final String KEY = "game";
     private Backdrop view;
     private TextView title, text;
-    private Button play, choose, report, help, slow, fast, icon, shape, size, touch, number, edges, look, samples;
+    private Button play, choose, report, help, slow, fast, icon, shape, size, touch, number, edges, look, samples, power;
     private LinearLayout touchRow, rateRow, lookRow;
     private SharedPreferences saved;
     private int job;
@@ -108,6 +108,12 @@ public class MainActivity extends Activity {
             saved.edit().putInt("msaa", now == 0 ? 2 : now == 2 ? 4 : 0).apply();
             showTouch();
         } });
+        power = button(""); // FNR3-AWAKE: keeps the phone's processor at full speed while the game runs
+        power.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
+            saved.edit().putBoolean("boost", !boost(MainActivity.this)).apply();
+            showTouch();
+            if (!boost(MainActivity.this)) toast("Boost off saves battery, but the game can get slow, mostly in the menus.");
+        } });
         edges = button(""); // soft edges
         edges.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
             saved.edit().putBoolean("smooth", !smooth(MainActivity.this)).apply();
@@ -129,7 +135,7 @@ public class MainActivity extends Activity {
 
         panel.addView(title);
         panel.addView(text);
-        panel.addView(rateRow = row(slow, fast, look));
+        panel.addView(rateRow = row(slow, fast, look, power));
         panel.addView(touchRow = row(touch, shape));
         panel.addView(lookRow = row(size, edges, samples, number));
         LinearLayout.LayoutParams playAt = new LinearLayout.LayoutParams(-1, dp(52));
@@ -169,6 +175,7 @@ public class MainActivity extends Activity {
         int askedSamples = getIntent().getIntExtra("msaa", -1);
         if (askedSamples >= 0) saved.edit().putInt("msaa", askedSamples).apply();
         if (getIntent().hasExtra("smooth")) saved.edit().putBoolean("smooth", getIntent().getBooleanExtra("smooth", true)).apply();
+        if (getIntent().hasExtra("boost")) saved.edit().putBoolean("boost", getIntent().getBooleanExtra("boost", true)).apply();
         showRate();
         showTouch();
         if (saved.contains(KEY)) check(); else welcome();
@@ -252,7 +259,11 @@ public class MainActivity extends Activity {
     /** 0: off, 2 or 4 samples in every dot. */
     static int msaa(Activity a) { int n = a.getSharedPreferences("MainActivity", MODE_PRIVATE).getInt("msaa", 0); return n == 2 || n == 4 ? n : 0; }
 
+    /** Whether the game keeps the processor busy so the phone does not slow it down (on unless the player turns it off). */
+    static boolean boost(Activity a) { return a.getSharedPreferences("MainActivity", MODE_PRIVATE).getBoolean("boost", true); }
+
     private void showTouch() {
+        power.setText(boost(this) ? "Boost: on" : "Boost: off");
         look.setText("Graphics: " + (preset(this) < 0 ? "Custom" : LOOKS[preset(this)]));
         samples.setText(msaa(this) == 0 ? "MSAA: off" : "MSAA: " + msaa(this) + "x");
         edges.setText(smooth(this) ? "FXAA: on" : "FXAA: off");
@@ -335,6 +346,8 @@ public class MainActivity extends Activity {
             + "The app has no game file inside and does not download one. The file is about 4.5 GB, on the phone or on an SD card.",
         "Start", "1. Tap Choose game file and pick your .iso file.\n2. Wait a few seconds while the app checks it.\n3. Tap Play. The first screen can take up to a minute.",
         "30 or 60 FPS", "30 is right for most phones. 60 is for fast phones only. The number at the bottom of the screen shows the FPS while you play: white is fine, yellow and red mean it dropped. If it drops often, choose 30 or a lower resolution. It may drop for a moment while a fight loads. The FPS button shows or hides it.",
+        "Boost", "On keeps the phone's processor at full speed while you play, which helps the game stay smooth, also in the menus and on battery. "
+            + "It uses more battery and the phone gets a little warmer. Off saves battery, but the game can get slow. Change it before you tap Play.",
         "Graphics", "One button for the whole look. Low: for slow phones. Medium: right for most phones. High: sharper. Ultra: the sharpest, for fast phones. "
             + "Custom means that you chose the resolution, FXAA or MSAA yourself.",
         "Resolution", "480 is what the PS2 drew: the lightest one, best for slow phones. 720, 900 and 1080 make the boxers and the ring sharper. "

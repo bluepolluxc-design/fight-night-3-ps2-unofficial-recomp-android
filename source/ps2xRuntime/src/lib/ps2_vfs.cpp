@@ -548,3 +548,191 @@ std::vector<PS2VfsDescriptorInfo> PS2Vfs::descriptors() const
         result.push_back({descriptor, entry.device, entry.path});
     return result;
 }
+
+// ---- FNR3-PROF: a test tool for the PC only. "prof N" in remote\debug.txt notes for N seconds, about 1000 times a second,
+// where the five busiest threads are (with the chain of callers) and writes it to remote\prof.txt. Nothing runs unless asked. ----
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+#include <tlhelp32.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <string>
+#include <thread>
+#include <vector>
+namespace
+{
+    constexpr int kProfFrames = 28;
+
+    // The stack of one stopped thread, innermost first. Returns how many addresses were written.
+    int fnr3ProfWalk(HANDLE thread, uint64_t *out)
+    {
+        CONTEXT ctx;
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (!GetThreadContext(thread, &ctx))
+            return 0;
+        int count = 0;
+        out[count++] = ctx.Rip;
+#if defined(_MSC_VER)
+        __try
+        {
+#endif
+            while (count < kProfFrames)
+            {
+                DWORD64 base = 0;
+                PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
+                if (function == nullptr)
+                {
+                    ctx.Rip = *reinterpret_cast<const DWORD64 *>(ctx.Rsp);
+                    ctx.Rsp += 8;
+                }
+                else
+                {
+                    PVOID handlerData = nullptr;
+                    DWORD64 frame = 0;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, function, &ctx, &handlerData, &frame, nullptr);
+                }
+                if (ctx.Rip < 0x10000u)
+                    break;
+                out[count++] = ctx.Rip;
+            }
+#if defined(_MSC_VER)
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+#endif
+        return count;
+    }
+
+    struct Fnr3ProfThread
+    {
+        DWORD id;
+        HANDLE handle;
+        uint64_t before, after;
+    };
+
+    uint64_t fnr3ProfCpu(HANDLE thread) // in 100 ns
+    {
+        FILETIME created, exited, kernel, user;
+        if (!GetThreadTimes(thread, &created, &exited, &kernel, &user))
+            return 0;
+        return ((static_cast<uint64_t>(kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime) +
+               ((static_cast<uint64_t>(user.dwHighDateTime) << 32) | user.dwLowDateTime);
+    }
+
+    void fnr3ProfRun(unsigned seconds, const std::string &file)
+    {
+        std::vector<Fnr3ProfThread> threads;
+        const DWORD self = GetCurrentThreadId(), process = GetCurrentProcessId();
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE)
+        {
+            THREADENTRY32 entry{};
+            entry.dwSize = sizeof(entry);
+            if (Thread32First(snap, &entry))
+            {
+                do
+                {
+                    if (entry.th32OwnerProcessID != process || entry.th32ThreadID == self)
+                        continue;
+                    HANDLE handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+                    if (handle != nullptr)
+                        threads.push_back({entry.th32ThreadID, handle, 0, 0});
+                } while (Thread32Next(snap, &entry));
+            }
+            CloseHandle(snap);
+        }
+        for (Fnr3ProfThread &t : threads)
+            t.before = fnr3ProfCpu(t.handle);
+        Sleep(500);
+        for (Fnr3ProfThread &t : threads)
+            t.after = fnr3ProfCpu(t.handle);
+        std::sort(threads.begin(), threads.end(),
+                  [](const Fnr3ProfThread &a, const Fnr3ProfThread &b) { return a.after - a.before > b.after - b.before; });
+        const size_t used = threads.size() < 5u ? threads.size() : 5u;
+        const size_t rounds = static_cast<size_t>(seconds) * 1000u;
+        const size_t width = 2u + static_cast<size_t>(kProfFrames); // thread, count, addresses
+        std::vector<uint64_t> data(rounds * used * width, 0u);
+        size_t samples = 0;
+        for (size_t i = 0; i < used; ++i)
+            threads[i].before = fnr3ProfCpu(threads[i].handle);
+        LARGE_INTEGER frequency, startCount, nowCount;
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&startCount);
+        // No memory is asked for and nothing is printed inside this loop: a stopped thread may hold those locks.
+        for (size_t round = 0; round < rounds; ++round)
+        {
+            for (size_t i = 0; i < used; ++i)
+            {
+                uint64_t *row = data.data() + samples * width;
+                if (SuspendThread(threads[i].handle) == static_cast<DWORD>(-1))
+                    continue;
+                row[0] = i;
+                row[1] = static_cast<uint64_t>(fnr3ProfWalk(threads[i].handle, row + 2));
+                ResumeThread(threads[i].handle);
+                ++samples;
+            }
+            const LONGLONG due = startCount.QuadPart + static_cast<LONGLONG>(round + 1u) * frequency.QuadPart / 1000;
+            for (;;)
+            {
+                QueryPerformanceCounter(&nowCount);
+                if (nowCount.QuadPart >= due)
+                    break;
+                Sleep(0);
+            }
+        }
+        QueryPerformanceCounter(&nowCount);
+        const double tookMs = static_cast<double>(nowCount.QuadPart - startCount.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart);
+        for (size_t i = 0; i < used; ++i)
+            threads[i].after = fnr3ProfCpu(threads[i].handle);
+        if (FILE *out = std::fopen(file.c_str(), "w"))
+        {
+            std::fprintf(out, "window_ms %.0f samples %llu threads %llu\n", tookMs, static_cast<unsigned long long>(samples),
+                         static_cast<unsigned long long>(used));
+            for (size_t i = 0; i < used; ++i)
+                std::fprintf(out, "T %llu id %lu cpu_ms %llu\n", static_cast<unsigned long long>(i), static_cast<unsigned long>(threads[i].id),
+                             static_cast<unsigned long long>((threads[i].after - threads[i].before) / 10000u));
+            HANDLE modules = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, process);
+            if (modules != INVALID_HANDLE_VALUE)
+            {
+                MODULEENTRY32W module{};
+                module.dwSize = sizeof(module);
+                if (Module32FirstW(modules, &module))
+                {
+                    do
+                    {
+                        std::fprintf(out, "M %llx %lx %ls\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(module.modBaseAddr)),
+                                     static_cast<unsigned long>(module.modBaseSize), module.szModule);
+                    } while (Module32NextW(modules, &module));
+                }
+                CloseHandle(modules);
+            }
+            for (size_t s = 0; s < samples; ++s)
+            {
+                const uint64_t *row = data.data() + s * width;
+                std::fprintf(out, "S %llu", static_cast<unsigned long long>(row[0]));
+                for (uint64_t k = 0; k < row[1]; ++k)
+                    std::fprintf(out, " %llx", static_cast<unsigned long long>(row[2u + k]));
+                std::fputc('\n', out);
+            }
+            std::fclose(out);
+        }
+        for (Fnr3ProfThread &t : threads)
+            CloseHandle(t.handle);
+        std::fprintf(stderr, "[fnr3:prof] %llu samples in %.0f ms written\n", static_cast<unsigned long long>(samples), tookMs);
+    }
+}
+
+void fnr3ProfStart(unsigned seconds, const char *path)
+{
+    static std::atomic<bool> s_busy{false};
+    if (seconds == 0u || seconds > 60u || path == nullptr || s_busy.exchange(true))
+        return;
+    std::thread([seconds, file = std::string(path)]()
+                {
+                    fnr3ProfRun(seconds, file);
+                    s_busy.store(false);
+                })
+        .detach();
+}
+#endif
